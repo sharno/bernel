@@ -22,8 +22,8 @@ Structs, enums, `Option`, `match`, generics, traits, `fails`, `?` and `catch`, c
 
 - Without `lld` installed, `--lto full` writes machine code and says nothing. `tools/build.sh` checks for it.
 - In Blood 0.0.22, using `errdefer` to release a file on a failed range check emitted accesses to `__blood_rt_tls`. [Scalar I/O](../kernel/scalar.blood) matches the result explicitly so the error path also builds without a host runtime. Check the linked kernel as well as running the hosted tests.
-- A linear type's privacy belongs to its namespace, not its file. Any file of the package that names `bernel.file` can make and take apart a `Ref`. `test/contracts` checks which files may.
-- `blood check` loads `*_tests.blood` with the rest, so it accepts kernel code that calls a test helper. `blood build` leaves test files out and rejects that code.
+- A linear type's privacy belongs to its namespace, not its file. Any file of the package that names `bernel.file` can make and take apart a `Ref`. `test/contracts` checks which files may ([blood#8547](https://github.com/anomalyco/blood/issues/8547)).
+- `blood check` loads `*_tests.blood` with the rest, so it accepts kernel code that calls a test helper. `blood build` leaves test files out and rejects that code ([blood#318](https://github.com/anomalyco/blood/issues/318)).
 - A value from a program can be any number, and Blood's checks turn an overflow into a stop of the whole kernel. Check the range before the first addition.
 - An inline assembly read that isn't marked as reading memory can move above the write it depends on. Reading through `%gs` as a load from address space 256 avoids it.
 - In LLVM IR an instruction that changes the flags must say `~{flags}`. `~{cc}`, the name C uses, is ignored without a word, and a comparison made before a `popfq` is then read after it. `tools/gen-hw.sh` refuses unknown names.
