@@ -69,7 +69,7 @@ Several paths can still fail after they have taken a reference: `execve` going t
 
 The protocol needs only the `DescriptorIo` service. The live layer uses `Hw`. The [test layer](kernel/scalar_tests.blood) supplies deterministic outcomes and checks the transfers, drops and signals. The live layer's `drop_reference` can only hand the reference to `Ref.release`, because only `bernel.file` can take one apart. The [Linux comparison](test/programs/files.c) checks that closing the last writer in a shared descriptor table gives the reader EOF, including after failed writes.
 
-Run [`test/contracts.sh`](test/contracts.sh) to check the compiler boundaries. It checks a clean copy first, then adds one invalid caller at a time. Each must produce the expected diagnostic in that caller, including a missing release on the error path of `?`.
+Run `blood run test/contracts/main.blood` from the repository's root to check the compiler boundaries. [The cases](test/contracts/main.blood) are a clean copy of the package and one invalid caller per copy. Blood must reject each caller with the expected diagnostic in that caller, including a missing release on the error path of `?`. `blood check` also loads test files, so one case is judged by `blood build`, which leaves them out. Blood lets every file that names a namespace build and take apart its private types. So the tool also checks that only the home files of `bernel.file`, `bernel.scalar` and `bernel.tree` name them.
 
 ### Mount tree locking
 

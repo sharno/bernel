@@ -1,0 +1,333 @@
+/// Checks that Blood rejects invalid callers of the kernel's typed boundaries, each for its stated reason. Run it from
+/// the repository's root: `blood run test/contracts/main.blood`.
+///
+/// Each case is checked in its own copy of the kernel's package, so the invalid definitions stay out of regular builds
+/// and editor checks, and the copies are checked at the same time.
+namespace contracts
+
+/// Which verb judges a copy. `check` also loads test files, so only `build` shows what the kernel itself can't use.
+@derive(Copy)
+priv enum Judge { Check, Build }
+
+/// What Blood must say about a package with one more file.
+priv enum Verdict {
+    Accepted
+    /// Rejected with this diagnostic code, reported in the added file.
+    Rejected { code: str, by: Judge }
+}
+
+/// One file added to the kernel as `kernel/contract.blood`.
+priv struct Case { priv name: str, priv verdict: Verdict, priv source: str }
+
+/// What a copy of the kernel's package is made of.
+priv fn sources() -> Vec<str> { ["kernel", "io", "metal", "package.blood", "package.lock"] }
+
+priv fn rejects(move name: str, move code: str, move source: str) -> Case { Case { name, verdict: .Rejected { code, by: .Check }, source } }
+
+priv fn unbuildable(move name: str, move code: str, move source: str) -> Case { Case { name, verdict: .Rejected { code, by: .Build }, source } }
+
+priv fn cases() -> Vec<Case> {
+    [
+        // The package itself must check, or every rejection below means nothing.
+        Case { name: "clean", verdict: .Accepted, source: "namespace bernel\n" },
+        rejects("lost-file", "linear_not_consumed", r#"
+namespace bernel.scalar
+priv fn forget(move file: FileUse) {}
+"#),
+        rejects("failed-preparation", "linear_not_consumed", r#"
+namespace bernel.scalar
+priv fn abandon(move file: FileUse, position: Position) needs { DescriptorIo } fails { bernel.Errno } {
+    let _ = checked_buffer(file, 0, 1, position)?
+    release_file(move file)
+}
+"#),
+        rejects("double-release", "use_after_move", r#"
+namespace bernel.scalar
+priv fn twice(move file: FileUse) needs { DescriptorIo } {
+    release_file(move file)
+    release_file(move file)
+}
+"#),
+        rejects("unprepared-transfer", "type_mismatch", r#"
+namespace bernel.scalar
+priv fn skip(move file: FileUse) needs { DescriptorIo } {
+    let _ = transfer_io(move file, .Read)
+}
+"#),
+        rejects("repeated-transfer", "use_after_move", r#"
+namespace bernel.scalar
+priv fn repeat(move ready: ReadyIo) needs { DescriptorIo } {
+    let _ = transfer_io(move ready, .Read)
+    let _ = transfer_io(move ready, .Write)
+}
+"#),
+        rejects("drop-borrow", "type_mismatch", r#"
+namespace bernel.scalar
+priv fn drop_address(address: u64) needs { DescriptorIo } {
+    DescriptorIo.drop_reference(address)
+}
+"#),
+        rejects("undeclared-hardware", "service_wiring", r#"
+namespace bernel.scalar
+priv fn bypass() -> u64 needs { DescriptorIo } { bernel.this_process() }
+"#),
+        rejects("unchecked-offset", "privacy_violation", r#"
+namespace bernel
+priv fn unchecked() -> bernel.scalar.Offset { bernel.scalar.Offset { bytes: NONE } }
+"#),
+        // A separate source file cannot even resolve the private FileUse type.
+        rejects("forged-borrow", "unbound_name", r#"
+namespace bernel
+priv fn forge() -> bernel.scalar.FileUse { bernel.scalar.FileUse.Borrowed { address: 0 } }
+"#),
+        rejects("forged-file", "privacy_violation", r#"
+namespace bernel
+priv fn forge(address: u64) -> bernel.file.Ref { bernel.file.Ref { address } }
+"#),
+        rejects("unpacked-file", "privacy_violation", r#"
+namespace bernel
+priv fn unpack_file(move f: bernel.file.Ref) -> u64 {
+    let bernel.file.Ref { address } = move f
+    address
+}
+"#),
+        // The kernel can't make a reference that counts nothing: that is for tests only.
+        unbuildable("test-file-in-kernel", "unbound_name", r#"
+namespace bernel
+pub fn forge(address: u64) -> u64 { bernel.file.test_forget(bernel.file.test_ref(address)) }
+"#),
+        rejects("leaked-file", "linear_not_consumed", r#"
+namespace bernel
+priv fn leak(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    file_kind(f.address())
+}
+"#),
+        rejects("leaked-file-on-error", "linear_not_consumed", r#"
+namespace bernel
+priv fn size(fd: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    let n = file_read(f.address(), Buf { at, left: 8, user: false }, 0)?
+    f.release()
+    n
+}
+"#),
+        rejects("released-twice", "use_after_move", r#"
+namespace bernel
+priv fn twice(fd: u64) needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    f.release()
+    f.release()
+}
+"#),
+        rejects("used-after-release", "use_after_move", r#"
+namespace bernel
+priv fn late(fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let f = fd_file(fd)?
+    f.release()
+    file_kind(f.address())
+}
+"#),
+        rejects("released-borrow", "moved_read_param", r#"
+namespace bernel
+priv fn not_mine(f: bernel.file.Ref) needs { Hw } { f.release() }
+"#),
+        rejects("descriptor-kept-and-lost", "linear_not_consumed", r#"
+namespace bernel
+priv fn closed(fd: u64) needs { Hw } { let _ = fd_take(fd) }
+"#),
+        rejects("missing-unlock", "linear_not_consumed", r#"
+namespace bernel
+priv fn leak_lock() needs { Hw } {
+    let tree = bernel.tree.lock()
+    let _ = mounts_first(tree.mounts)
+}
+"#),
+        rejects("double-unlock", "use_after_move", r#"
+namespace bernel
+priv fn unlock_twice() needs { Hw } {
+    let tree = bernel.tree.lock()
+    bernel.tree.unlock(move tree)
+    bernel.tree.unlock(move tree)
+}
+"#),
+        rejects("mutate-after-unlock", "use_after_move", r#"
+namespace bernel
+priv fn late_link(m: u64) needs { Hw } {
+    let tree = bernel.tree.lock()
+    bernel.tree.unlock(move tree)
+    mount_link(tree, m)
+}
+"#),
+        rejects("rename-only-update", "type_mismatch", r#"
+namespace bernel
+priv fn partial_lock(m: u64) needs { Hw } {
+    let names = bernel.tree.names()
+    mount_unlink(names, m)
+    bernel.tree.release(move names)
+}
+"#),
+        rejects("wrong-drain-guard", "type_mismatch", r#"
+namespace bernel
+priv fn wrong_guard() needs { Hw } {
+    let mounts = bernel.tree.mounts()
+    drain_pending(mounts)
+    bernel.tree.release(move mounts)
+}
+"#),
+        rejects("forged-guard", "privacy_violation", r#"
+namespace bernel
+priv fn forge() -> bernel.tree.Guard<bernel.tree.Mounts> {
+    bernel.tree.Guard<bernel.tree.Mounts> { address: 0 }
+}
+"#),
+        rejects("reversed-tree-locks", "privacy_violation", r#"
+namespace bernel
+priv fn reversed() -> bernel.tree.Locked needs { Hw } {
+    let mounts = bernel.tree.mounts()
+    let names = bernel.tree.names()
+    bernel.tree.Locked { names: move names, mounts: move mounts }
+}
+"#),
+    ]
+}
+
+/// Whether one line of `blood check` reports `code` in the added file, as `[phase] rejected code: ... at
+/// kernel/contract.blood:line:column`.
+priv fn reports(line: str, code: str) -> bool {
+    let words = std.text.split(line, " ")
+    words.len() > 2 && words[1] == "rejected" && words[2] == "$code:" && std.text.contains(line, "kernel/contract.blood:")
+}
+
+priv fn meets(verdict: Verdict, out: std.sys.Output) -> bool {
+    match verdict {
+        .Accepted => out.status is std.sys.Exit.Code { code: 0u8 }
+        .Rejected { code, .. } => !(out.status is std.sys.Exit.Code { code: 0u8 })
+            && std.text.lines("${out.stdout}${out.stderr}").any() { line => reports(line, code) }
+    }
+}
+
+priv fn describe(verdict: Verdict) -> str {
+    match verdict {
+        .Accepted => "accepted"
+        .Rejected { code, by: .Check } => code.clone()
+        .Rejected { code, by: .Build } => "$code when built"
+    }
+}
+
+/// Copy the kernel's package to `dir` and add `source` to it.
+priv fn prepare(dir: str, source: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(dir)?
+    let cp = std.sys.command("cp")
+    std.sys.arg(mut cp, "-R")
+    for s in sources() { std.sys.arg(mut cp, s) }
+    std.sys.arg(mut cp, dir)
+    let outs = std.sys.run_batch([cp], 1)?
+    if !(outs[0].status is std.sys.Exit.Code { code: 0u8 }) { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1 }, path: dir.clone() } }
+    std.sys.Fs.write_atomic("$dir/kernel/contract.blood", std.bytes.of_str(source).view_of())?
+}
+
+priv fn judge_in(dir: str, verdict: Verdict) -> std.sys.Command {
+    let c = std.sys.command("blood")
+    match verdict {
+        .Accepted | .Rejected { by: .Check, .. } => std.sys.arg(mut c, "check")
+        .Rejected { by: .Build, .. } => {
+            for a in ["build", "bernel", "--target", "linux-x64", "--emit", "staticlib", "-o", "$dir/bernel.a"] { std.sys.arg(mut c, a) }
+        }
+    }
+    std.sys.arg(mut c, "--no-color")
+    c.cwd = dir.clone()
+    c
+}
+
+
+/// A namespace whose private fields carry a guarantee, and the only files that may be at home in it. Blood lets any file
+/// of the package that names a namespace construct and take apart its types, so the guarantee holds only while no
+/// other file does.
+priv struct Seal { priv space: str, priv homes: Vec<str> }
+
+priv fn seals() -> Vec<Seal> {
+    [
+        Seal { space: "bernel.file", homes: ["kernel/ref.blood", "kernel/ref_tests.blood"] },
+        Seal { space: "bernel.scalar", homes: ["kernel/scalar.blood", "kernel/scalar_tests.blood"] },
+        Seal { space: "bernel.tree", homes: ["io/tree.blood"] },
+    ]
+}
+
+/// Whether `line` puts its file at home in `ns`: it names the namespace or one inside it, or declares an item there.
+priv fn enters(line: str, ns: str) -> bool {
+    let t = std.text.trim(line)
+    t == "namespace $ns" || std.text.starts_with(t, "namespace $ns.") || std.text.starts_with(t, "namespace $ns;")
+        || ["fn", "struct", "enum", "const", "layer", "service", "trait"].any() { k => std.text.contains(line, "$k $ns.") }
+}
+
+/// The kernel's source files, as git sees them, untracked ones too.
+priv fn kernel_files() -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let ls = std.sys.command("git")
+    for a in ["ls-files", "--cached", "--others", "--exclude-standard", "--", "kernel/*.blood", "io/*.blood", "metal/*.blood"] { std.sys.arg(mut ls, a) }
+    let outs = std.sys.run_batch([ls], 1)?
+    if !(outs[0].status is std.sys.Exit.Code { code: 0u8 }) { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1 }, path: "git ls-files" } }
+    std.text.lines(outs[0].stdout).filter() { f => f.len() > 0 }
+}
+
+/// How many files are at home in a sealed namespace without being one of its homes.
+priv fn trespasses() -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let found: u64 = 0
+    for f in kernel_files()? {
+        // A file that isn't text can't name a namespace, but it can't be a source either.
+        let read: Option<str> = try std.sys.Fs.read_text(f)
+        let .Some(text) = read else { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1 }, path: f.clone() } }
+        for s in seals() {
+            let home = s.homes.any() { h => h == f }
+            let entered = std.text.lines(text).any() { line => enters(line, s.space) }
+            if !home && entered {
+                found += 1
+                std.sys.Stdio.eprintln("FAIL $f enters ${s.space}, which only ${std.text.join(s.homes, ", ")} may")
+            }
+        }
+    }
+    if found == 0 { std.sys.Stdio.eprintln("ok   no file outside its home enters a sealed namespace") }
+    found
+}
+
+/// How many cases Blood judged otherwise than they say.
+priv fn run(base: str) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let all = cases()
+    for i in 0..all.len() { prepare("$base/${all[i].name}", all[i].source)? }
+    let outs = std.sys.run_batch(all.map() { c => judge_in("$base/${c.name}", c.verdict) }, all.len())?
+    let failed: u64 = 0
+    for i in 0..all.len() {
+        let c = all[i]
+        if meets(c.verdict, outs[i]) {
+            std.sys.Stdio.eprintln("ok   ${c.name} (${describe(c.verdict)})")
+        } else {
+            failed += 1
+            std.sys.Stdio.eprintln("FAIL ${c.name}: expected ${describe(c.verdict)}")
+            std.sys.Stdio.eprintln("${outs[i].stdout}${outs[i].stderr}")
+        }
+    }
+    failed
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let scratch = match try std.r#test.TempDir.with_prefix("contracts") {
+        .Ok(d) => d
+        .Err(e) => {
+            std.sys.Stdio.eprintln("no scratch directory: $e")
+            return 2
+        }
+    }
+    let result = try { trespasses()? + run(scratch.path())? }
+    scratch.close_quiet()
+    match result {
+        .Ok(0) => 0
+        .Ok(n) => {
+            std.sys.Stdio.eprintln("$n failed")
+            1
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("could not run the checks: $e")
+            2
+        }
+    }
+}
