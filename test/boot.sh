@@ -1,18 +1,25 @@
 #!/bin/sh
 # Boots out/bernel in several ways at once and checks what each one prints. Needs QEMU; takes seconds with KVM.
 # Usage: test/boot.sh [kvm|tcg]
-cd "$(dirname "$0")/.."
-export ACCEL=${1:-kvm}
+cd "$(dirname "$0")/.." || exit 1
+export ACCEL="${1:-kvm}"
 # These boots have no programs, also when the caller has some.
 unset ARCHIVE DISK
 [ "$ACCEL" = kvm ] && limit=10 || limit=50
-dir=$(mktemp -d)
+dir=$(mktemp -d) || exit 1
+trap 'rm -rf "$dir"' EXIT
 # name, processors, memory, exit status (33 = fine, 35 = panic), text that must appear, command line
 one() {
-  CPUS=$2 MEM=$3 CPU_FLAGS=$CPU_FLAGS timeout $limit tools/run.sh $6 > "$dir/$1" 2>&1 < /dev/null
+  CPUS=$2 MEM=$3 CPU_FLAGS=$CPU_FLAGS timeout "$limit" tools/run.sh "$6" > "$dir/$1" 2>&1 < /dev/null
   got=$?
-  if [ $got = "$4" ] && grep -qE "$5" "$dir/$1"; then echo "ok   $1"
-  else echo "FAIL $1: exit $got, wanted $4 and /$5/"; grep -v " to 0x" "$dir/$1" | tail -${LINES_SHOWN:-14}; fi
+  if [ "$got" = "$4" ] && grep -qE "$5" "$dir/$1"; then
+    echo "ok   $1"
+  else
+    # A bare wait returns success even when one of the background boots failed.
+    : > "$dir/failed"
+    echo "FAIL $1: exit $got, wanted $4 and /$5/"
+    grep -v " to 0x" "$dir/$1" | tail -n "${LINES_SHOWN:-14}"
+  fi
 }
 one one-cpu 1 256M 33 'all ok' selftest &
 one four-cpus 4 1G 33 'processors running: 4' selftest &
@@ -35,3 +42,4 @@ PLAIN=1 one restart 2 256M 0 'bn_run' 'die=panic panic=1' &
 PLAIN=1 one restart-without-a-clock 2 256M 0 'asked to' 'die=early panic=1' &
 PLAIN=1 one restart-after-two-faults 2 256M 0 'bn_run' 'die=twice panic=1' &
 wait
+[ ! -f "$dir/failed" ]
