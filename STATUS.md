@@ -198,4 +198,15 @@ Without KVM, run `test/boot.sh tcg`. With the archive and Linux image in place, 
     ACCEL=tcg ARCHIVE=out/programs.cpio CPUS=2 tools/run.sh settle init=/files
     ACCEL=tcg ARCHIVE=out/programs.cpio CPUS=2 tools/linux.sh files
 
+### Try an interactive shell
+
+After `tools/build.sh`, run [`tools/demo.sh`](tools/demo.sh) with the path to a static x86-64 Linux BusyBox executable. The Alpine `busybox-static` build includes the required shell, `mount` and `--install`. The script uses `file` and `cpio` on the host. BusyBox runs in the guest.
+
+    tools/demo.sh ./busybox
+    ACCEL=tcg ARCHIVE=out/bernel-demo.cpio tools/run.sh
+
+The shell starts on the serial terminal with `/dev`, `/dev/pts` and `/proc` mounted. Try `cat /proc/self/mounts` or `echo hello > /tmp/note && cat /tmp/note`. Files live in memory until you type `exit` to stop the guest.
+
+### Boot options
+
 On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `root=/dev/vda`, `root=/dev/vda1` or `root=PARTUUID=...` takes the root from a disk or a partition, read-only unless there is also `rw`, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct`, `stack`, `early`, `twice`, `stuck` or `deaf` ends it that way. `settle` waits at the end until nothing is left and counts what was not given back. `write=` names the disks of a PC that may be written, and `defend=` and `meltdown=` choose the defenses, see [docs/metal.md](docs/metal.md).

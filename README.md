@@ -7,7 +7,7 @@ A kernel that runs Linux programs, written in [Blood](https://blood-lang.org). I
 
 Early work: do not rely on it. Programs that need a call it doesn't have fail.
 
-This fork of [bernel](https://github.com/maria-rcks/bernel) uses Blood's type system to make resource lifetimes explicit in [scalar file I/O](DESIGN.md#scalar-file-io) and [mount tree locking](DESIGN.md#mount-tree-locking). Run `blood test` for unit tests and `test/contracts.sh` to check that Blood rejects invalid callers.
+This fork of [bernel](https://github.com/maria-rcks/bernel) uses Blood's type system to make resource lifetimes explicit in [scalar file I/O](DESIGN.md#scalar-file-io) and [mount tree locking](DESIGN.md#mount-tree-locking). Run `blood test` for unit tests and `test/contracts.sh` to check that Blood rejects invalid callers. To try the kernel in QEMU, [boot a BusyBox shell](STATUS.md#try-an-interactive-shell).
 
 ## Benchmarks
 
