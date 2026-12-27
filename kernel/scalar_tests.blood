@@ -1,0 +1,159 @@
+namespace bernel.scalar
+
+// Only the test layer needs a mutable record of the effects of one operation.
+priv struct IoCounts {
+    priv transfers: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    priv drops: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    priv signals: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+@derive(Copy)
+priv enum TransferPlan {
+    None
+    Call { direction: IoDirection, position: Position, length: u64, result: Result<u64, bernel.Errno> }
+}
+
+priv struct ExpectedIo { priv transfer: TransferPlan = .None, priv drops: u64 = 0, priv signals: u64 = 0 }
+
+priv fn check_counts(counts: IoCounts, expected: ExpectedIo) {
+    let transfers: u64 = match expected.transfer { .None => 0, .Call { .. } => 1 }
+    assert counts.transfers.load(.Relaxed) == transfers
+    assert counts.drops.load(.Relaxed) == expected.drops
+    assert counts.signals.load(.Relaxed) == expected.signals
+}
+
+@derive(Copy)
+priv enum TestDevice { Stream, Seekable }
+
+@derive(Copy)
+priv enum TestTable { SoleThread, Shared }
+
+priv layer DescriptorIo.Test(table: TestTable, device: TestDevice, expected: ExpectedIo): DescriptorIo {
+    let counts: IoCounts = IoCounts {}
+    defer check_counts(counts, expected)
+    fn acquire(fd: Descriptor) -> FileUse fails { bernel.Errno } {
+        if fd.number != 4 { fail bernel.EBADF }
+        match table {
+            .SoleThread => .Borrowed { address: 4096 }
+            .Shared => .Retained { ref: FileRef { address: 4096 } }
+        }
+    }
+    fn seekable(file: FileUse) -> bool {
+        assert file_address(file) == 4096
+        device is .Seekable
+    }
+    fn transfer(io: ReadyIo, direction: IoDirection) -> u64 fails { bernel.Errno } {
+        assert counts.drops.load(.Relaxed) == 0
+        assert file_address(io.file) == 4096
+        assert io.buffer.user && io.buffer.at == 512
+        assert counts.transfers.fetch_add(1, .Relaxed) == 0
+        match expected.transfer {
+            .None => fail bernel.EIO
+            .Call { direction: wanted, position, length, result } => {
+                assert direction == wanted
+                assert io.position == position
+                assert io.buffer.left == length
+                bernel.unpack(result)?
+            }
+        }
+    }
+    fn drop_reference(move ref: FileRef) {
+        let FileRef { address } = move ref
+        assert address == 4096
+        assert counts.drops.fetch_add(1, .Relaxed) == 0
+    }
+    fn broken_pipe() {
+        if table is .Shared { assert counts.drops.load(.Relaxed) == 1 }
+        assert counts.signals.fetch_add(1, .Relaxed) == 0
+    }
+}
+
+test "a borrowed read ignores the high descriptor bits and returns a short count" {
+    let call = TransferPlan.Call { direction: .Read, position: .Current, length: 8, result: .Ok(7) }
+    provide { DescriptorIo.Test(.SoleThread, .Stream, ExpectedIo { transfer: call }) } {
+        assert scalar_io(0xffff_ffff_0000_0004, .Read, 512, 8, .Current)? == 7
+    }
+}
+
+test "a positioned write retains the file through transfer and releases it once" {
+    let position = at(0)?
+    let call = TransferPlan.Call { direction: .Write, position, length: 8, result: .Ok(8) }
+    provide { DescriptorIo.Test(.Shared, .Seekable, ExpectedIo { transfer: call, drops: 1 }) } {
+        assert scalar_io(4, .Write, 512, 8, position)? == 8
+    }
+}
+
+test "the largest signed offset is valid and the transfer limit precedes the range check" {
+    let position = at(0x7fff_ffff_ffff_ffff)?
+    let call = TransferPlan.Call { direction: .Read, position, length: 0x7fff_f000, result: .Ok(0) }
+    provide { DescriptorIo.Test(.Shared, .Seekable, ExpectedIo { transfer: call, drops: 1 }) } {
+        assert scalar_io(4, .Read, 512, 0xffff_ffff_ffff_ffff, position)? == 0
+    }
+}
+
+test "negative offsets including the current-position sentinel are invalid" {
+    let min = try at(0x8000_0000_0000_0000)
+    let minus_one = try at(0xffff_ffff_ffff_ffff)
+    assert min is .Err(e) && e.code == bernel.EINVAL.code
+    assert minus_one is .Err(e) && e.code == bernel.EINVAL.code
+}
+
+test "a missing descriptor takes precedence over a bad buffer and acquires nothing" {
+    provide { DescriptorIo.Test(.Shared, .Stream, ExpectedIo {}) } {
+        let result = try scalar_io(99, .Read, bernel.USER_END, 1, .Current)
+        assert result is .Err(e) && e.code == bernel.EBADF.code
+    }
+}
+
+test "a stream rejects positional access before the range check and releases its reference" {
+    provide { DescriptorIo.Test(.Shared, .Stream, ExpectedIo { drops: 1 }) } {
+        let result = try scalar_io(4, .Write, bernel.USER_END, 1, at(4)?)
+        assert result is .Err(e) && e.code == bernel.ESPIPE.code
+    }
+}
+
+test "a rejected buffer releases a retained file without a transfer" {
+    provide { DescriptorIo.Test(.Shared, .Seekable, ExpectedIo { drops: 1 }) } {
+        let result = try scalar_io(4, .Read, bernel.USER_END, 1, .Current)
+        assert result is .Err(e) && e.code == bernel.EFAULT.code
+    }
+}
+
+test "a rejected buffer ends a borrow without dropping a reference" {
+    provide { DescriptorIo.Test(.SoleThread, .Seekable, ExpectedIo {}) } {
+        let result = try scalar_io(4, .Write, bernel.USER_END, 1, .Current)
+        assert result is .Err(e) && e.code == bernel.EFAULT.code
+    }
+}
+
+test "a shared broken pipe is released before signaling" {
+    let call = TransferPlan.Call { direction: .Write, position: .Current, length: 1, result: .Err(bernel.EPIPE) }
+    provide { DescriptorIo.Test(.Shared, .Stream, ExpectedIo { transfer: call, drops: 1, signals: 1 }) } {
+        let result = try scalar_io(4, .Write, 512, 1, .Current)
+        assert result is .Err(e) && e.code == bernel.EPIPE.code
+    }
+}
+
+test "a borrowed broken pipe still signals" {
+    let call = TransferPlan.Call { direction: .Write, position: .Current, length: 1, result: .Err(bernel.EPIPE) }
+    provide { DescriptorIo.Test(.SoleThread, .Stream, ExpectedIo { transfer: call, signals: 1 }) } {
+        let result = try scalar_io(4, .Write, 512, 1, .Current)
+        assert result is .Err(e) && e.code == bernel.EPIPE.code
+    }
+}
+
+test "a read error never signals even for EPIPE" {
+    let call = TransferPlan.Call { direction: .Read, position: .Current, length: 8, result: .Err(bernel.EPIPE) }
+    provide { DescriptorIo.Test(.Shared, .Stream, ExpectedIo { transfer: call, drops: 1 }) } {
+        let result = try scalar_io(4, .Read, 512, 8, .Current)
+        assert result is .Err(e) && e.code == bernel.EPIPE.code
+    }
+}
+
+test "other write errors preserve errno and release without signaling" {
+    let call = TransferPlan.Call { direction: .Write, position: .Current, length: 8, result: .Err(bernel.EAGAIN) }
+    provide { DescriptorIo.Test(.Shared, .Stream, ExpectedIo { transfer: call, drops: 1 }) } {
+        let result = try scalar_io(4, .Write, 512, 8, .Current)
+        assert result is .Err(e) && e.code == bernel.EAGAIN.code
+    }
+}

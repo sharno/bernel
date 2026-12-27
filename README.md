@@ -7,6 +7,8 @@ A kernel that runs Linux programs, written in [Blood](https://blood-lang.org). I
 
 Early work: do not rely on it. Programs that need a call it doesn't have fail.
 
+This fork of [bernel](https://github.com/maria-rcks/bernel) uses Blood's type system to make kernel resource lifetimes explicit. The first change covers [scalar file I/O](DESIGN.md#scalar-file-io). Run `blood test` to exercise it without booting a VM.
+
 ## Benchmarks
 
 <picture>

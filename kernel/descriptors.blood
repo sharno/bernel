@@ -48,16 +48,25 @@ fn fd_frame(r: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
 /// How many descriptors from 0 on may be in use.
 pub fn fds_end(r: u64) -> u64 needs { Hw } { Hw.vr64(r + R_FILES_END) }
 
+/// Borrow an entry while holding the process lock or as the process's only thread.
+/// The close-on-exec bit belongs to the slot and never travels with the open file.
+@inline
+pub fn fd_lookup(r: u64, fd: u64) -> u64 needs { Hw } fails { Errno } {
+    let slot = fd_slot(r, fd)
+    if slot == 0 { fail EBADF }
+    let file = Hw.r64(slot) & FD_FILE
+    if file == 0 { fail EBADF }
+    file
+}
+
 /// The file behind a descriptor, with a reference the caller drops.
 pub fn fd_file(fd: u64) -> u64 needs { Hw } fails { Errno } {
     let r = this_process()
     let flags = lock(r + R_LOCK)
-    let slot = fd_slot(r, fd)
-    let f: u64 = if slot == 0 { 0 } else { Hw.r64(slot) & FD_FILE }
-    if f != 0 { file_keep(f) }
+    let result = try fd_lookup(r, fd)
+    if result is .Ok(f) { file_keep(f) }
     unlock(r + R_LOCK, flags)
-    if f == 0 { fail EBADF }
-    f
+    unpack(result)?
 }
 
 /// The same for another process, or 0. The family is locked, so the process stays.
@@ -84,20 +93,6 @@ pub fn fd_after(r: u64, from: u64, to: u64) -> u64 needs { Hw } {
     unlock(r + R_LOCK, flags)
     fd
 }
-
-/// The file of a descriptor for the time of one call, to be given to [[fd_done]]. In a process with one thread nobody else
-/// can close it meanwhile, so it needs neither the lock nor a reference. The lowest bit says whether it has one.
-pub fn fd_use(fd: u64) -> u64 needs { Hw } fails { Errno } {
-    let r = this_process()
-    if Hw.vr64(r + R_THREAD_COUNT) != 1 { return fd_file(fd)? | 1 }
-    let slot = fd_slot(r, fd)
-    let f: u64 = if slot == 0 { 0 } else { Hw.r64(slot) & FD_FILE }
-    if f == 0 { fail EBADF }
-    f
-}
-
-@inline
-pub fn fd_done(f: u64) needs { Hw } { if f & 1 == 1 { file_drop(f - 1) } }
 
 /// Note `v` in a place, and what that says about the whole table. The process is locked.
 fn fd_put(r: u64, fd: u64, slot: u64, v: u64) needs { Hw } {

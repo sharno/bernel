@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -10,6 +11,26 @@
 #include <unistd.h>
 static void say(const char *what, long r) { printf("%s: %ld %s\n", what, r < 0 ? -1 : r, r < 0 ? strerror(errno) : ""); }
 static char big[1 << 17];
+
+// While the parent waits in pthread_join every operation takes a file reference.
+// A leaked writer turns the final nonblocking read into EAGAIN instead of EOF.
+static void *shared_files(void *unused) {
+    int p[2];
+    char byte;
+    if (pipe2(p, O_NONBLOCK) < 0) {
+        say("shared pipe", -1);
+        return NULL;
+    }
+    printf("shared write: %zd\n", write(p[1], "x", 1));
+    say("shared positional write to a pipe", pwrite(p[1], "x", 1, 0));
+    say("shared write from nowhere", write(p[1], (void *)8, 1));
+    close(p[1]);
+    printf("shared read: %zd\n", read(p[0], &byte, 1));
+    printf("shared end: %zd\n", read(p[0], &byte, 1));
+    close(p[0]);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     int p[2];
@@ -55,6 +76,12 @@ int main(int argc, char **argv) {
     say("pread", (pread(f, b, 3, 1), b[0] == 'E' && b[2] == 'F'));
     say("and the position stays", (read(f, b, 1), b[0]));
     say("write a read-only file", write(f, b, 1));
+    say("pread at -1", pread(f, b, 1, -1));
+    say("pwrite at -1", pwrite(f, b, 1, -1));
+    say("negative position on a bad descriptor", pread(-1, b, 1, -2));
+    printf("position after rejected operations: %lld\n", (long long)lseek(f, 0, SEEK_CUR));
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, shared_files, NULL) != 0 || pthread_join(worker, NULL) != 0) return 1;
     struct timespec t = {0, 20000000}, a, z;
     clock_gettime(CLOCK_MONOTONIC, &a);
     say("sleep", nanosleep(&t, 0));

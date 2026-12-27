@@ -27,6 +27,9 @@ pub const O_CLOEXEC: u64 = 0x8_0000
 /// For `at`: this kind has no position, or use the file's own.
 pub const HERE: u64 = 0xffff_ffff_ffff_ffff
 
+/// Linux limits a single transfer to the largest page multiple below 2 GiB.
+pub const LONGEST: u64 = 0x7fff_f000
+
 /// Bytes to fill or to take, in user or kernel memory. It moves forward as it is used.
 @derive(Copy)
 pub struct Buf { at: u64, left: u64, user: bool }

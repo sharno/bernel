@@ -36,6 +36,15 @@ goes on: 2
 pread: 1 
 and the position stays: 1 
 write a read-only file: -1 Bad file descriptor
+pread at -1: -1 Invalid argument
+pwrite at -1: -1 Invalid argument
+negative position on a bad descriptor: -1 Invalid argument
+position after rejected operations: 6
+shared write: 1
+shared positional write to a pipe: -1 Invalid seek
+shared write from nowhere: -1 Bad address
+shared read: 1
+shared end: 0
 sleep: 0 
 long enough: 1 
 not far too long: 1 

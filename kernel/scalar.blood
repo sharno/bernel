@@ -1,0 +1,126 @@
+/// Scalar read, write, pread64 and pwrite64. Only the live layer touches machine state.
+namespace bernel.scalar
+
+@derive(Copy)
+priv struct Descriptor { priv number: u64 }
+
+@derive(Copy, Eq)
+pub enum IoDirection { Read, Write }
+
+@derive(Copy, Eq)
+pub struct Offset { priv bytes: u64 }
+
+@derive(Copy, Eq)
+pub enum Position { Current, At { offset: Offset } }
+
+/// Decode the signed syscall argument before looking up the descriptor. In particular,
+/// the bit pattern for -1 must never select the file's current position.
+pub fn at(raw: u64) -> Position fails { bernel.Errno } {
+    if raw >= 1 << 63 { fail bernel.EINVAL }
+    .At { offset: Offset { bytes: raw } }
+}
+
+/// Only a retained use carries authority to decrement the reference count.
+priv linear struct FileRef { priv address: u64 }
+
+priv linear enum FileUse {
+    Borrowed { address: u64 }
+    Retained { ref: FileRef }
+}
+
+/// A file with a checked position and user range. The transfer still has to handle page faults.
+priv linear struct ReadyIo { priv file: FileUse, priv buffer: bernel.Buf, priv position: Position }
+
+priv service DescriptorIo {
+    fn acquire(fd: Descriptor) -> FileUse fails { bernel.Errno }
+    fn seekable(file: FileUse) -> bool
+    fn transfer(io: ReadyIo, direction: IoDirection) -> u64 fails { bernel.Errno }
+    fn drop_reference(move ref: FileRef)
+    fn broken_pipe()
+}
+
+priv fn release_file(move file: FileUse) needs { DescriptorIo } {
+    match move file {
+        .Borrowed { .. } => ()
+        .Retained { ref } => DescriptorIo.drop_reference(move ref)
+    }
+}
+
+priv fn checked_buffer(file: FileUse, address: u64, len: u64, position: Position) -> bernel.Buf needs { DescriptorIo } fails { bernel.Errno } {
+    if position is .At { .. } && !DescriptorIo.seekable(file) { fail bernel.ESPIPE }
+    bernel.buf_user(address, bernel.smaller(len, bernel.LONGEST))?
+}
+
+priv fn prepare_io(move file: FileUse, address: u64, len: u64, position: Position) -> ReadyIo needs { DescriptorIo } fails { bernel.Errno } {
+    // Blood 0.0.22 emits thread-local unwinding state for errdefer. The kernel has no host runtime.
+    match try checked_buffer(file, address, len, position) {
+        .Ok(buffer) => ReadyIo { file: move file, buffer, position }
+        .Err(e) => {
+            release_file(move file)
+            fail e
+        }
+    }
+}
+
+priv fn transfer_io(move io: ReadyIo, direction: IoDirection) -> Result<u64, bernel.Errno> needs { DescriptorIo } {
+    let result = try DescriptorIo.transfer(io, direction)
+    let ReadyIo { file, .. } = move io
+    release_file(move file)
+    result
+}
+
+priv fn scalar_io(raw_fd: u64, direction: IoDirection, address: u64, len: u64, position: Position) -> u64 needs { DescriptorIo } fails { bernel.Errno } {
+    let file = DescriptorIo.acquire(Descriptor { number: bernel.low(raw_fd) })?
+    let ready = prepare_io(move file, address, len, position)?
+    let result = transfer_io(move ready, direction)
+    // A broken pipe is reported to the thread only after giving up the file.
+    if direction is .Write && result is .Err(e) && e.code == bernel.EPIPE.code {
+        DescriptorIo.broken_pipe()
+    }
+    bernel.unpack(result)?
+}
+
+@inline
+priv fn file_address(file: FileUse) -> u64 {
+    match file {
+        .Borrowed { address } => address
+        .Retained { ref } => ref.address
+    }
+}
+
+priv layer DescriptorIo.Live: DescriptorIo needs { bernel.Hw } {
+    fn acquire(fd: Descriptor) -> FileUse fails { bernel.Errno } {
+        // No other thread can close this slot while the sole thread is using it.
+        let r = bernel.this_process()
+        if bernel.Hw.vr64(r + bernel.R_THREAD_COUNT) == 1 {
+            return .Borrowed { address: bernel.fd_lookup(r, fd.number)? }
+        }
+        .Retained { ref: FileRef { address: bernel.fd_file(fd.number)? } }
+    }
+    fn seekable(file: FileUse) -> bool { bernel.kind_has_position(file_address(file)) }
+    fn transfer(io: ReadyIo, direction: IoDirection) -> u64 fails { bernel.Errno } {
+        let f = file_address(io.file)
+        let place = match io.position {
+            .Current => bernel.HERE
+            .At { offset } => offset.bytes
+        }
+        match direction {
+            .Read => bernel.file_read(f, io.buffer, place)?
+            .Write => bernel.file_write(f, io.buffer, place)?
+        }
+    }
+    fn drop_reference(move ref: FileRef) {
+        let FileRef { address } = move ref
+        bernel.file_drop(address)
+    }
+    fn broken_pipe() {
+        let flags = bernel.family_lock()
+        let process = bernel.this_process()
+        bernel.signal_post(process, bernel.this_thread(), bernel.SIGPIPE, 0, bernel.signer(process), 0)
+        bernel.family_unlock(flags)
+    }
+}
+
+pub fn transfer(raw_fd: u64, direction: IoDirection, address: u64, len: u64, position: Position) -> u64 needs { bernel.Hw } fails { bernel.Errno } {
+    provide { DescriptorIo.Live } { scalar_io(raw_fd, direction, address, len, position)? }
+}

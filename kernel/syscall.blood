@@ -57,8 +57,8 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
     let b = arg(frame, F_RSI)
     let c = arg(frame, F_RDX)
     match nr {
-        0 => read(low(a), b, c, HERE)?,
-        1 => write(low(a), b, c, HERE)?,
+        0 => bernel.scalar.transfer(a, .Read, b, c, .Current)?,
+        1 => bernel.scalar.transfer(a, .Write, b, c, .Current)?,
         3 => {
             let f = fd_swap(low(a), 0, false)?
             if f == 0 { fail EBADF }
@@ -89,8 +89,8 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
             0
         }
         15 => sigreturn(frame),
-        17 => read(low(a), b, c, arg(frame, F_R10))?,
-        18 => write(low(a), b, c, arg(frame, F_R10))?,
+        17 => bernel.scalar.transfer(a, .Read, b, c, bernel.scalar.at(arg(frame, F_R10))?)?,
+        18 => bernel.scalar.transfer(a, .Write, b, c, bernel.scalar.at(arg(frame, F_R10))?)?,
         22 => pipe(a, 0)?,
         24 => {
             thread_yield()
@@ -725,37 +725,6 @@ fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
         }
         _ => fail EINVAL,
     }
-}
-
-const LONGEST: u64 = 0x7fff_f000
-
-fn read(fd: u64, to: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_use(fd)?
-    let r = try move_user(f & 0xffff_ffff_ffff_fffe, to, len, at, false)
-    fd_done(f)
-    unpack(r)?
-}
-
-fn write(fd: u64, from: u64, len: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_use(fd)?
-    let r = try move_user(f & 0xffff_ffff_ffff_fffe, from, len, at, true)
-    fd_done(f)
-    if r is .Err(e) && e.code == EPIPE.code {
-        let flags = family_lock()
-        signal_post(this_process(), this_thread(), SIGPIPE, 0, signer(this_process()), 0)
-        family_unlock(flags)
-    }
-    unpack(r)?
-}
-
-fn move_user(f: u64, at: u64, len: u64, place: u64, write: bool) -> u64 needs { Hw } fails { Errno } {
-    if place != HERE {
-        if place >= 1 << 63 { fail EINVAL }
-        if !kind_has_position(f) { fail ESPIPE }
-    }
-    // A buffer that reaches out of a program's memory is refused whole, one with a hole only from there on.
-    let b = buf_user(at, if len > LONGEST { LONGEST } else { len })?
-    if write { file_write(f, b, place)? } else { file_read(f, b, place)? }
 }
 
 /// The path at `at`, copied to a frame of its own. The caller frees `at - at % PAGE - DIRECT`.
