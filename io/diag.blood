@@ -300,6 +300,9 @@ fn rule_fits(at: u64, p: Peer, room: u64) -> bool needs { Hw } {
 
 fn turn32(v: u64) -> u64 { (turn16(v & 0xffff) << 16) | turn16((v >> 16) & 0xffff) }
 
+@derive(Copy)
+priv enum SocketScan { Next, Done }
+
 fn unix_list_tell(mut o: Out, m: u64, all: bool) needs { Hw } fails { Errno } {
     let states = if all { le32(m + 20) } else { NONE32 }
     let number = le32(m + 24)
@@ -310,22 +313,24 @@ fn unix_list_tell(mut o: Out, m: u64, all: bool) needs { Hw } fails { Errno } {
         if !all && i != number % LISTS { continue }
         let s = socket_after(i, 0)
         while s != 0 {
-            let r: Result<u64, Errno> = try {
+            let step: Result<SocketScan, Errno> = try {
                 if is_unix(s) && unix_shown(s) && (states >> unix_state_told(s)) & 1 == 1 && (all || Hw.r64(s + S_NUMBER) & NONE32 == number) {
                     if !all && cookie != NONE32 && cookie != Hw.r64(s + S_NUMBER) & NONE32 { fail ESTALE }
                     unix_one_tell(mut o, s, show, all)?
-                    1
-                } else { 0 }
+                    if all { .Next } else { .Done }
+                } else { .Next }
             }
-            if r is .Err(e) {
-                socket_let_go(s)
-                fail e
+            match step {
+                .Ok(.Next) => s = socket_after(i, s)
+                .Ok(.Done) => {
+                    socket_let_go(s)
+                    return
+                }
+                .Err(e) => {
+                    socket_let_go(s)
+                    fail e
+                }
             }
-            if r is .Ok(n) && n == 1 && !all {
-                socket_let_go(s)
-                return
-            }
-            s = socket_after(i, s)
         }
         give_way()
     }
