@@ -50,7 +50,7 @@ priv fn checked_buffer(file: FileUse, address: u64, len: u64, position: Position
 }
 
 priv fn prepare_io(move file: FileUse, address: u64, len: u64, position: Position) -> ReadyIo needs { DescriptorIo } fails { bernel.Errno } {
-    // Blood 0.0.22 emits thread-local unwinding state for errdefer. The kernel has no host runtime.
+    // Blood (0.0.22 to 0.0.24) emits thread-local unwinding state for errdefer and defer. The kernel has no host runtime.
     match try checked_buffer(file, address, len, position) {
         .Ok(buffer) => ReadyIo { file: move file, buffer, position }
         .Err(e) => {

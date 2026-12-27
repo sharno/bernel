@@ -183,7 +183,7 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 
 ## Build and run
 
-Needs Blood 0.0.22, clang, LLVM and lld 18, QEMU, and for the test programs `musl-gcc` and `cpio`.
+Needs Blood 0.0.24, clang, LLVM and lld 18, QEMU, and for the test programs `musl-gcc` and `cpio`.
 
 To check the scalar file protocol on the host, run `blood test kernel/scalar_tests.blood`. The kernel build targets x86-64 even on an Arm host. Building the full test archive still needs a Linux userland.
 
