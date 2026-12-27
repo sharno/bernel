@@ -61,6 +61,8 @@ Sources: opened while writing this were Linux's interface headers for virtio, th
 
 The protocol needs only the `DescriptorIo` service. The live layer uses `Hw`. The [test layer](kernel/scalar_tests.blood) supplies deterministic outcomes and checks the transfers, drops and signals. A linear type enforces consumption of a reference. The live layer must still decrement the actual count. The [Linux comparison](test/programs/files.c) checks that closing the last writer in a shared descriptor table gives the reader EOF, including after failed writes.
 
+Run [`test/contracts.sh`](test/contracts.sh) to check the compiler boundaries. It checks a clean copy first, then adds one invalid caller at a time. Each must produce the expected diagnostic in that caller, including a missing release on the error path of `?`.
+
 ## Processor bugs
 
 The places are in the entry code and in `switch_to`. As with SMAP, each is written as no-ops that boot replaces on processors that need it, so others pay nothing. Four defenses exist, in `metal/defend.blood` and `metal/isolate.blood`: page tables of their own for programs, a fence after the entry's `swapgs`, clearing the processor's buffers on the way out, and the one switch that newer processors have to keep a program's branch history away from the kernel. The rest of the table is *(planned)*.

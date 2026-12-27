@@ -67,6 +67,8 @@
 
 | Command | What it does |
 |---|---|
+| `blood test` | exercises scalar file I/O with a deterministic descriptor service |
+| `test/contracts.sh` | checks that Blood rejects invalid resource use and undeclared hardware access |
 | `test/boot.sh` | boots 19 machines with 1 to 16 processors and up to 8 GiB. One checks that a second consumer waits for detached mount cleanup. Eleven stop with intentional faults, including three that must restart. |
 | `test/programs.sh` | programs that work, programs that must be stopped for breaking a memory rule, both fuzzers, crowds of processes and threads on up to 16 processors, and output compared with Linux for a dozen programs, two of them shell scripts |
 | `test/bench.sh`, `bench/boot.py`, `bench/churn.c` | times against Linux in the same machine: calls, boots, and threads that share a memory map |
