@@ -121,7 +121,11 @@ int main(int argc, char **argv) {
     slurp("/proc/meminfo"); long total = atol(line("MemTotal:") + 9), mfree = atol(line("MemFree:") + 8), avail = atol(line("MemAvailable:") + 13); printf("memory: %d %d %d\n", total > 100000, mfree < total, avail > mfree / 2); { long most = atol(line("CommitLimit:") + 12), now = atol(line("Committed_AS:") + 13); void *big = mmap(0, 64 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); slurp("/proc/meminfo"); long then = atol(line("Committed_AS:") + 13); printf("promised: %d %d, more by what was asked for %d\n", most > 50000, now > 0, then - now > 60000 && then - now < 70000), munmap(big, 64 << 20); }
     slurp("/proc/cpuinfo"); int cpus = 0; for (char *q = text; (q = strstr(q, "processor\t: ")); q++) cpus++; printf("processors %d, %d, flags %d\n", cpus, (int)sysconf(_SC_NPROCESSORS_ONLN), strstr(line("flags"), " sse2 ") != 0);
     slurp("/proc/stat"), printf("stat: %d %d %d\n", !strncmp(text, "cpu  ", 5), strstr(text, "\ncpu1 ") != 0, atol(line("btime") + 6) > 1700000000);
-    double up, idle, l1, l5, l15; int run, all, last; slurp("/proc/uptime"), printf("uptime: %d %d\n", sscanf(text, "%lf %lf", &up, &idle), up > 0), slurp("/proc/loadavg"), printf("load: %d\n", sscanf(text, "%lf %lf %lf %d/%d %d", &l1, &l5, &l15, &run, &all, &last));
+    double up, idle, l1, l5, l15; int run, all, last;
+    slurp("/proc/uptime");
+    int uptime_fields = sscanf(text, "%lf %lf", &up, &idle);
+    printf("uptime: %d %d\n", uptime_fields, uptime_fields == 2 && up > 0);
+    slurp("/proc/loadavg"), printf("load: %d\n", sscanf(text, "%lf %lf %lf %d/%d %d", &l1, &l5, &l15, &run, &all, &last));
     slurp("/proc/sys/kernel/random/uuid"), strcpy(b, text), printf("uuid: %zu %c %d\n", strlen(text), text[14], strchr("89ab", text[19]) != 0), slurp("/proc/sys/kernel/random/uuid"), printf("another: %d\n", strcmp(b, text) != 0);
     slurp("/proc/sys/kernel/random/boot_id"), strcpy(b, text), slurp("/proc/sys/kernel/random/boot_id"), printf("the same: %d\n", !strcmp(b, text));
     mkdir("/here/m", 0755), mount("t", "/here/a b", "tmpfs", MS_RDONLY, 0); slurp("/proc/self/mounts"); { char *q = strstr(text, "/here/a\\040b"); printf("mounted: %.*s\n", q ? (int)strcspn(q, ",") : 7, q ? q : "missing"); }

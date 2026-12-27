@@ -1,5 +1,6 @@
+mode 40751
 pivot_root on the first root: 0 
-mode 0
+stat /n after pivot: -1 No such file or directory
 /n/new: -1 No such file or directory
 move: -1 Symbolic link loop
 chroot: 0 

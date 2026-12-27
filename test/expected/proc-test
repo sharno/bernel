@@ -111,7 +111,7 @@ memory: 1 1 1
 promised: 1 1, more by what was asked for 1
 processors 2, 2, flags 1
 stat: 1 1 1
-uptime: 2 0
+uptime: 2 1
 load: 6
 uuid: 37 4 1
 another: 1

@@ -20,8 +20,14 @@ static long pivot(const char *a, const char *b) { return syscall(SYS_pivot_root,
 static long same(const char *a, const char *b) { struct stat x, y; if (stat(a, &x) || stat(b, &y)) return -1; return x.st_dev == y.st_dev && x.st_ino == y.st_ino; }
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
-    say("pivot_root on the first root", (mkdir("/n", 0755), mount("n", "/n", "tmpfs", 0, "mode=0751"), mkdir("/n/old", 0755), pivot("/n", "/n/old")));
-    struct stat s; stat("/n", &s), printf("mode %o\n", s.st_mode);
+    if (mkdir("/n", 0755) || mount("n", "/n", "tmpfs", 0, "mode=0751")) { say("mount /n", -1); return 1; }
+    // After a successful pivot the new root no longer has a directory named /n.
+    struct stat s;
+    if (stat("/n", &s)) { say("stat /n", -1); return 1; }
+    printf("mode %o\n", s.st_mode);
+    if (mkdir("/n/old", 0755)) { say("mkdir /n/old", -1); return 1; }
+    say("pivot_root on the first root", pivot("/n", "/n/old"));
+    say("stat /n after pivot", stat("/n", &s));
     // what switch_root does
     put("/n/new"), put("/first"), chdir("/n"), say("move", mount(".", "/", 0, MS_MOVE, 0)), say("chroot", chroot(".")), cwd(), has("/new"), has("/first");
     say("up from the root", same("/..", "/")), say("chroot to a file", chroot("/new")), say("to nothing", chroot("/none"));
