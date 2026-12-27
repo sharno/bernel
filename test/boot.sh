@@ -16,6 +16,7 @@ one() {
 }
 one one-cpu 1 256M 33 'all ok' selftest &
 one four-cpus 4 1G 33 'processors running: 4' selftest &
+one mount-drain 2 256M 33 'mount drain ok' 'settle test=mount-drain' &
 one sixteen-cpus 16 8G 33 'processors running: 16' selftest &
 one data 2 256M 35 'page fault.*error 0x11' die=data &
 one direct 2 256M 35 'page fault.*error 0x11' die=direct &

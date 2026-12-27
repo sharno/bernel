@@ -322,6 +322,7 @@ pub fn io_start() needs { Hw } {
     if has_word("test=isolate") { isolate_test() }
     if has_word("test=disk") { disk_test() }
     if has_word("test=pages") { pages_test() }
+    if has_word("test=mount-drain") { mount_drain_test() }
 }
 
 /// Do now what is otherwise done a moment later, so that whoever counts sees nothing that only waits to be freed.
@@ -346,6 +347,7 @@ pub fn io_stop() needs { Hw } {
 pub fn io_thread(what: u64, arg: u64) needs { Hw } {
     match what {
         RUN_DISK_TEST => disk_test_thread(arg),
+        RUN_MOUNT_DRAIN_TEST => mount_drain_test_thread(arg),
         RUN_WRITER => writer_run(),
         RUN_LOOKS => looks_run(),
         RUN_NETCARD => netcard_run(arg),

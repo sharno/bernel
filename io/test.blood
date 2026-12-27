@@ -3,6 +3,44 @@ namespace bernel
 
 /// From [[RUN_IO]] on.
 pub const RUN_DISK_TEST: u64 = 16
+pub const RUN_MOUNT_DRAIN_TEST: u64 = 22
+
+/// Force the writer to hold a detached mount after taking it off the list.
+/// A second consumer must wait even though it sees an empty list.
+pub fn mount_drain_test() needs { Hw } {
+    let fs = global(V_DEVICE_FILES)
+    let before = Hw.vr64(fs + FS_MOUNTS)
+    let done = DIRECT + frame()
+    let prepared = try {
+        let m = mount_new(fs, Hw.r64(fs + FS_ROOT), MOUNT_DETACHED)?
+        let waiter = thread_new(RUN_MOUNT_DRAIN_TEST, done)?
+        (m, waiter)
+    }
+    match prepared {
+        .Err(_) => panic("cannot start the mount drain test")
+        .Ok((m, waiter)) => {
+            let filesystems = Hw.at_k_vars() + V_FS_MUTEX
+            let drain = Hw.at_k_vars() + V_MOUNT_DRAIN
+            mutex_lock(filesystems)
+            mount_ended(m)
+            // fs_end cannot decrement FS_MOUNTS until we let the writer proceed.
+            while !mutex_waiting(filesystems) { thread_yield() }
+            thread_start(waiter)
+            while !mutex_waiting(drain) && Hw.load_acq64(done) == 0 { thread_yield() }
+            let early = Hw.load_acq64(done)
+            mutex_unlock(filesystems)
+            while Hw.load_acq64(done) == 0 { thread_yield() }
+            frame_free(done - DIRECT)
+            if early != 0 || Hw.vr64(fs + FS_MOUNTS) != before { panic("mount drain returned before release") }
+            log("mount drain ok")
+        }
+    }
+}
+
+pub fn mount_drain_test_thread(done: u64) needs { Hw } {
+    mounts_end()
+    Hw.store_rel64(done, 1)
+}
 
 const X_DISK: u64 = 0
 const X_FIRST: u64 = 8
