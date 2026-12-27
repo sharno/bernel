@@ -45,7 +45,8 @@ const V_RENAMES: u64 = V_IO + 192
 const V_NAMES_MOST: u64 = V_IO + 200
 const V_NAMES_HAND: u64 = V_IO + 208
 pub const V_SECRET: u64 = V_IO + 216
-pub const V_RENAME_MUTEX: u64 = V_IO + 256
+/// The 48-byte mutex between V_MOUNT_DRAIN and V_MOUNT_MUTEX.
+pub const V_RENAME_MUTEX: u64 = V_IO + 272
 
 pub fn names_start() needs { Hw } {
     let pa = frames_run(NAME_CHAINS * 32 / PAGE)

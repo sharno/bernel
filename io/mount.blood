@@ -33,6 +33,8 @@ pub const MOUNT_NO_TIMES: u64 = 8
 /// Added to the count of a detached mount until the processors' counts are in it, so it can't seem to end before.
 const NOT_YET: u64 = 1 << 40
 
+/// Serializes consumers of the detached list. Producers can still queue a parent from mount_free.
+const V_MOUNT_DRAIN: u64 = V_IO + 224
 const V_MOUNT_MUTEX: u64 = V_IO + 320
 const V_MOUNTS: u64 = V_IO + 368
 /// Detached mounts whose last user left, for [[mounts_end]].
@@ -82,16 +84,22 @@ fn mount_ended(m: u64) needs { Hw } {
     writer_wake()
 }
 
-/// Let go of detached mounts that nobody uses any more.
+/// Wait for any earlier consumer and release the remaining detached mounts.
 pub fn mounts_end() needs { Hw } {
-    while Hw.vr64(Hw.at_k_vars() + V_MOUNTS_ENDED) != 0 {
-        let m = Hw.swap64(Hw.at_k_vars() + V_MOUNTS_ENDED, 0)
+    // An empty list can mean the writer already took a batch. Settle and shutdown
+    // must wait through the last mount_free, which can sleep and enqueue a parent.
+    let drain = Hw.at_k_vars() + V_MOUNT_DRAIN
+    let pending = Hw.at_k_vars() + V_MOUNTS_ENDED
+    mutex_lock(drain)
+    while Hw.vr64(pending) != 0 {
+        let m = Hw.swap64(pending, 0)
         while m != 0 {
             let next = Hw.r64(m + MT_NEXT)
             mount_free(m)
             m = next
         }
     }
+    mutex_unlock(drain)
 }
 
 pub fn mount_keep(m: u64) needs { Hw } { mount_count(m, 1) }
