@@ -51,15 +51,23 @@ A PVH loader (`qemu -kernel`) enters `arch/boot.S` in 32-bit mode. That sets up 
 
 Sources: opened while writing this were Linux's interface headers for virtio, the man pages' structures as the C library's headers have them, and FreeBSD's `sys/fs/ext2fs` (BSD): its headers, checksum and hash files. The directory hash is a translation of the last, with its notices kept. PCI, virtio's behavior, ext4's extents and index, and the journal's format were written from general knowledge of those published formats, without a document at hand, and settled by what QEMU, `e2fsck` and Linux accept. No source of Linux, e2fsprogs or other copyleft code was opened.
 
+### File references
+
+An open file lives until its last reference goes. [`bernel.file`](kernel/ref.blood) is the only code that changes the count. Everywhere else a reference is a linear `bernel.file.Ref`: `fd_file`, `new` and every `open` return one. `release` gives it up, and a function that keeps it takes it with `move`. So Blood rejects a lost reference, including one lost on the error path of `?`, a second release, and a release of a reference the code never had.
+
+A reference the kernel keeps in its own memory is a word in a slot, such as a descriptor, a poll entry, a memory area, a message in flight or the running program. `put` moves a reference into an empty slot, and `take` moves it out again. The slot holds up to three flag bits beside the address. Descriptors keep close-on-exec there. `keep_at` makes another reference while the lock that guards the slot is held. `with_fd` holds a descriptor's file for the length of a call. Blood can't follow a word through memory, so code that writes a slot with `Hw` directly is not checked.
+
+Several paths can still fail after they have taken a reference: `execve` going through scripts and `binfmt_misc` rules, stat on a path or a descriptor, and descriptor passing over Unix sockets. One owner holds the references there and lends them to the work, then releases them once whatever the result.
+
 ### Scalar file I/O
 
 [`bernel.scalar`](kernel/scalar.blood) handles `read`, `write`, `pread64` and `pwrite64`. The first two use `Position.Current`. The other two must decode a signed offset before looking up the descriptor. A negative offset returns `EINVAL`, even if the descriptor is invalid. Only the live layer translates `Current` to the file implementation's `HERE` sentinel.
 
-1. A successful lookup produces a linear `FileUse`. The sole thread of a process can borrow the file. A thread sharing the table takes a `FileRef` under the process lock.
+1. A successful lookup produces a linear `FileUse`. The sole thread of a process can borrow the file. A thread sharing the table takes a `bernel.file.Ref` under the process lock.
 2. Preparation consumes that use. It checks seekability for positioned operations, caps the length and checks the user address range. Success produces a linear `ReadyIo`. Failure gives up the file immediately.
 3. A transfer consumes `ReadyIo` and ends the borrow or drops the retained reference on both success and error. A write reporting `EPIPE` posts `SIGPIPE` after cleanup.
 
-The protocol needs only the `DescriptorIo` service. The live layer uses `Hw`. The [test layer](kernel/scalar_tests.blood) supplies deterministic outcomes and checks the transfers, drops and signals. A linear type enforces consumption of a reference. The live layer must still decrement the actual count. The [Linux comparison](test/programs/files.c) checks that closing the last writer in a shared descriptor table gives the reader EOF, including after failed writes.
+The protocol needs only the `DescriptorIo` service. The live layer uses `Hw`. The [test layer](kernel/scalar_tests.blood) supplies deterministic outcomes and checks the transfers, drops and signals. The live layer's `drop_reference` can only hand the reference to `Ref.release`, because only `bernel.file` can take one apart. The [Linux comparison](test/programs/files.c) checks that closing the last writer in a shared descriptor table gives the reader EOF, including after failed writes.
 
 Run [`test/contracts.sh`](test/contracts.sh) to check the compiler boundaries. It checks a clean copy first, then adds one invalid caller at a time. Each must produce the expected diagnostic in that caller, including a missing release on the error path of `?`.
 

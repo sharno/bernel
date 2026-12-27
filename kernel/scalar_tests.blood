@@ -35,7 +35,7 @@ priv layer DescriptorIo.Test(table: TestTable, device: TestDevice, expected: Exp
         if fd.number != 4 { fail bernel.EBADF }
         match table {
             .SoleThread => .Borrowed { address: 4096 }
-            .Shared => .Retained { ref: FileRef { address: 4096 } }
+            .Shared => .Retained { ref: bernel.file.test_ref(4096) }
         }
     }
     fn seekable(file: FileUse) -> bool {
@@ -57,9 +57,8 @@ priv layer DescriptorIo.Test(table: TestTable, device: TestDevice, expected: Exp
             }
         }
     }
-    fn drop_reference(move ref: FileRef) {
-        let FileRef { address } = move ref
-        assert address == 4096
+    fn drop_reference(move ref: bernel.file.Ref) {
+        assert bernel.file.test_forget(move ref) == 4096
         assert counts.drops.fetch_add(1, .Relaxed) == 0
     }
     fn broken_pipe() {

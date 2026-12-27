@@ -89,6 +89,7 @@ pub fn area_free(space: u64, from: u64, to: u64) -> bool needs { Hw } {
 }
 
 /// Add an area where there is none. It takes over the reference to the file.
+/// A new area like `a`. It takes a reference of its own to `a.file`, which the caller keeps alive.
 pub fn area_add(space: u64, a: Area) -> u64 needs { Hw } fails { Errno } {
     if Hw.r64(space + S_COUNT) >= AREAS_MAX { fail ENOMEM }
     let x = object_new(K_AREA)?
@@ -111,7 +112,8 @@ fn area_write(x: u64, a: Area) needs { Hw } {
     Hw.w64(x + AR_TO, a.to)
     Hw.w64(x + AR_PROT, a.prot)
     Hw.w64(x + AR_SHARED, a.shared)
-    Hw.w64(x + AR_FILE, a.file)
+    // A new object is zeroed, so the slot is empty.
+    if a.file != 0 { bernel.file.put(x + AR_FILE, bernel.file.share(a.file), 0) }
     Hw.w64(x + AR_OFFSET, a.offset)
     Hw.w64(x + AR_LEN, a.len)
 }
@@ -201,7 +203,7 @@ pub fn areas_bury(first: u64) needs { Hw } {
     let x = first
     while x != 0 {
         let next = Hw.r64(x + AR_NEXT)
-        if Hw.r64(x + AR_FILE) != 0 { file_drop(Hw.r64(x + AR_FILE)) }
+        bernel.file.release(bernel.file.take(x + AR_FILE))
         object_free(K_AREA, x)
         x = next
     }
@@ -222,7 +224,6 @@ pub fn area_split(space: u64, at: u64) needs { Hw } fails { Errno } {
         Hw.w64(x + AR_TO, a.to)
         fail e
     }
-    if file != 0 { file_keep(file) }
     if r is .Ok(tail) { area_lock_set(tail, area_locked(x)) }
     Hw.w64(x + AR_LEN, in_head)
 }

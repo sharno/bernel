@@ -210,14 +210,14 @@ fn is_master(f: u64) -> bool needs { Hw } { file_kind(f) == KIND_PTY }
 // ---- opening and closing
 
 /// Open a terminal device: `/dev/tty`, `/dev/console`, `/dev/ttyS0`, `/dev/ptmx`, or a pseudoterminal.
-pub fn terminal_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn terminal_open(at: Place, n: u64, flags: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     let device = Hw.r64(n + N_DEVICE)
     let master = device == 0x502
     let ty: u64 = if master { pty_new()? } else { tty_enter(device)? }
     let r = try open_file(if master { KIND_PTY } else { KIND_TERMINAL }, at, n, flags)
-    match r {
+    match move r {
         .Ok(f) => {
-            Hw.w64(file_data(f) + OP_TERMINAL, ty)
+            Hw.w64(file_data(f.address()) + OP_TERMINAL, ty)
             // The console never becomes a session's terminal by itself, only when asked.
             if flags & 0x100 == 0 && !master && device != 0x501 && device != 0x500 { let _ = tty_adopt(ty, false) }
             f

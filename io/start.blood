@@ -154,9 +154,10 @@ fn archive_unpack() needs { Hw } fails { Errno } {
                     let link: Bytes = if mode & S_IFMT == S_IFLNK { data } else { Bytes { at: 0, len: 0 } }
                     name_enter(dir.name, last, mode & 0xffff, (hex8(h + 78) << 8) | hex8(h + 86), link)?
                     if mode & S_IFMT == S_IFREG && data.len != 0 {
-                        let f = path_open(name, O_WRONLY, 0)?
+                        let f_ref = path_open(name, O_WRONLY, 0)?
+                        let f = f_ref.address()
                         let r: Result<u64, Errno> = try { file_write(f, Buf { at: data.at, left: data.len, user: false }, HERE)? }
-                        file_drop(f)
+                        f_ref.release()
                         let _ = unpack(r)?
                     }
                 }

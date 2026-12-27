@@ -219,7 +219,7 @@ fn rule_order(number: u64, order: u64) needs { Hw } fails { Errno } {
 }
 
 fn rule_free(u: u64) needs { Hw } {
-    if Hw.r64(u + RU_FILE) != 0 { file_drop(Hw.r64(u + RU_FILE)) }
+    bernel.file.release(bernel.file.take(u + RU_FILE))
     frame_free(u - DIRECT)
 }
 
@@ -273,8 +273,8 @@ fn rule_new(t: Bytes) needs { Hw } fails { Errno } {
     let r: Result<u64, Errno> = try {
         rule_read(t, u)?
         if Hw.r64(u + RU_FLAGS) & IS_OPEN != 0 {
-            let f = path_open(rule_program(u), O_RUNS, 0)?
-            Hw.w64(u + RU_FILE, f)
+            // A new frame is zeroed, so the slot is empty.
+            bernel.file.put(u + RU_FILE, path_open(rule_program(u), O_RUNS, 0)?, 0)
         }
         0
     }
@@ -363,8 +363,7 @@ fn rule_read(t: Bytes, u: u64) needs { Hw } fails { Errno } {
 
 /// What a rule says about a file: the program's path, copied for the caller, its file if that is open already, held, and
 /// the flags. An empty path when no rule is about it.
-@derive(Copy)
-pub struct Through { path: Bytes, file: u64, flags: u64 }
+pub linear struct Through { pub path: Bytes, pub file: Option<bernel.file.Ref>, pub flags: u64 }
 
 /// Whether there may be any.
 @inline
@@ -373,26 +372,34 @@ pub fn format_rules() -> bool needs { Hw } { rule_first() != 0 }
 /// Look for a rule about a file with these first bytes, of which there are [[FIRST_BYTES]], and this path. The program's
 /// path goes to `to`, which has room for [[RULE_MOST]].
 pub fn format_find(first: u64, path: Bytes, to: u64) -> Through needs { Hw } {
-    let none = Through { path: Bytes { at: to, len: 0 }, file: 0, flags: 0 }
     // For most machines all there is to do.
-    if rule_first() == 0 || Hw.vr64(global(V_FORMATS) + FO_OFF) != 0 { return none }
+    if rule_first() == 0 || Hw.vr64(global(V_FORMATS) + FO_OFF) != 0 { return through_none(to) }
     let dot = path.len
     while dot != 0 && Hw.r8(path.at + dot - 1) != '.' { dot -= 1 }
-    let found = none
     mutex_lock(global(V_FORMATS))
     let u = rule_first()
     while u != 0 {
         if Hw.r64(u + RU_ON) != 0 && rule_fits_file(u, first, path, dot) {
             let p = rule_program(u)
             Hw.copy(to, p.at, p.len)
-            found = Through { path: Bytes { at: to, len: p.len }, file: Hw.r64(u + RU_FILE), flags: Hw.r64(u + RU_FLAGS) }
-            if found.file != 0 { file_keep(found.file) }
-            break
+            // The mutex keeps the rule, and with it its file.
+            let found = Through { path: Bytes { at: to, len: p.len }, file: bernel.file.keep_at(u + RU_FILE), flags: Hw.r64(u + RU_FLAGS) }
+            mutex_unlock(global(V_FORMATS))
+            return found
         }
         u = Hw.r64(u + RU_NEXT)
     }
     mutex_unlock(global(V_FORMATS))
-    found
+    through_none(to)
+}
+
+/// No rule is about the file.
+pub fn through_none(to: u64) -> Through { Through { path: Bytes { at: to, len: 0 }, file: .None, flags: 0 } }
+
+/// Give up the file a rule held for the caller.
+pub fn through_release(move t: Through) needs { Hw } {
+    let Through { path: _, file, flags: _ } = move t
+    bernel.file.release(move file)
 }
 
 /// `dot` is where the path goes on behind its last dot, or 0 without one.

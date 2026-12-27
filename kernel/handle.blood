@@ -67,7 +67,7 @@ pub fn handle_poll(h: u64) -> u64 needs { Hw } { if Hw.load_acq64(h + HD_OVER) !
 /// A descriptor for `r`, or for process `id`.
 pub fn handle_open(r: u64, id: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     let h = handle_get(r, id)?
-    let f = file_new(KIND_PIDFD, h, O_RDWR | (flags & O_NONBLOCK)) catch { e => {
+    let f = bernel.file.new(KIND_PIDFD, h, O_RDWR | (flags & O_NONBLOCK)) catch { e => {
         handle_drop(h)
         fail e
     } }
@@ -88,11 +88,12 @@ fn handle_process(h: u64) -> u64 needs { Hw } {
 
 /// The serial number a descriptor stands for, for [[process_wait_id]], and whether it shouldn't wait.
 pub fn handle_asked(fd: u64) -> (u64, bool) needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
+    let f_ref = fd_file(fd)?
+    let f = f_ref.address()
     let ok = file_kind(f) == KIND_PIDFD
     let serial: u64 = if ok { Hw.r64(file_data(f) + HD_SERIAL) } else { 0 }
     let hurry = file_flags(f) & O_NONBLOCK != 0
-    file_drop(f)
+    f_ref.release()
     if !ok { fail EBADF }
     (serial, hurry)
 }
@@ -100,7 +101,8 @@ pub fn handle_asked(fd: u64) -> (u64, bool) needs { Hw } fails { Errno } {
 /// `pidfd_send_signal`.
 pub fn pidfd_signal(fd: u64, sig: u64, info: u64, how: u64) needs { Hw } fails { Errno } {
     if how != 0 { fail EINVAL }
-    let f = fd_file(fd)?
+    let f_ref = fd_file(fd)?
+    let f = f_ref.address()
     let r: Result<u64, Errno> = try {
         if file_kind(f) != KIND_PIDFD { fail EBADF }
         if sig > 64 || (info != 0 && get_user64(info)? & 0xffff_ffff != sig) { fail EINVAL }
@@ -113,6 +115,6 @@ pub fn pidfd_signal(fd: u64, sig: u64, info: u64, how: u64) needs { Hw } fails {
         if refused { fail EPERM }
         0
     }
-    file_drop(f)
+    f_ref.release()
     let _ = unpack(r)?
 }

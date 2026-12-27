@@ -279,11 +279,11 @@ fn close(s: u64) needs { Hw } { if is_unix(s) { unix_close(s) } else { if Hw.r64
 
 /// A descriptor for a new socket, whose only user it is.
 fn socket_file(s: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = try { file_new(KIND_SOCKET, s, O_RDWR | (flags & O_NONBLOCK))? } catch { e => {
+    let f = try { bernel.file.new(KIND_SOCKET, s, O_RDWR | (flags & O_NONBLOCK))? } catch { e => {
         close(s)
         fail e
     } }
-    if is_unix(s) { unix_has_file(s, f) }
+    if is_unix(s) { unix_has_file(s, f.address()) }
     fd_new(f, 0, flags & O_CLOEXEC != 0)?
 }
 
@@ -326,21 +326,16 @@ pub fn call_socketpair(family: u64, kind: u64, protocol: u64, to: u64) -> u64 ne
         fail e
     } }
     let y = try { socket_file(b, flags)? } catch { e => {
-        fd_close(x)
+        fd_undo(x)
         fail e
     } }
     let told: Result<u64, Errno> = try { put_user64(to, x | (y << 32))?; 0 }
     if told is .Err(e) {
-        fd_close(x)
-        fd_close(y)
+        fd_undo(x)
+        fd_undo(y)
         fail e
     }
     0
-}
-
-fn fd_close(fd: u64) needs { Hw } {
-    let f = try { fd_swap(fd, 0, false)? } catch { Errno { .. } => 0 }
-    if f != 0 { file_drop(f) }
 }
 
 /// An address from a program: in a frame the caller frees, with its length. At most 128 bytes, zeros behind it.
@@ -369,8 +364,7 @@ const NAMES_BIND: u64 = 1
 const NAMES_CONNECT: u64 = 2
 
 fn call_with_name(fd: u64, at: u64, len: u64, what: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try {
         let s = socket_of(f)?
         let name = name_in(at, len & 0xffff_ffff)?
         let r: Result<u64, Errno> = try {
@@ -390,9 +384,7 @@ fn call_with_name(fd: u64, at: u64, len: u64, what: u64) -> u64 needs { Hw } fai
         }
         frame_free(name.at - DIRECT)
         unpack(r)?
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 pub fn call_bind(fd: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errno } { call_with_name(fd, at, len, NAMES_BIND)? }
@@ -400,34 +392,28 @@ pub fn call_bind(fd: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errno }
 pub fn call_connect(fd: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errno } { call_with_name(fd, at, len, NAMES_CONNECT)? }
 
 pub fn call_listen(fd: u64, most: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try {
         let s = socket_of(f)?
         let n = smaller(most & 0xffff_ffff, 4096)
         if is_unix(s) { unix_listen(s, n)? } else { if is_tcp(s) { tcp_listen(s, n)? } else { fail ENOTSUP } }
         0
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 pub fn call_accept(fd: u64, at: u64, len_at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     flags_right(flags)?
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try {
         let a = ask_new(ASK_ACCEPT, socket_of(f)?, pieces_of(Buf { at: 0, left: 0, user: false }), 0)
         let new = ask_do(f, mut a)?
         let x = socket_file(new, flags)?
         // Also of one that was broken off meanwhile, which only reading it will tell.
         let told: Result<u64, Errno> = try { if is_inet(new) { peer_name_out(new, inet_there(new), at, len_at)? } else { socket_name_out(new, true, at, len_at)? }; 0 }
         if told is .Err(e) {
-            fd_close(x)
+            fd_undo(x)
             fail e
         }
         x
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 fn socket_name_out(s: u64, other: bool, at: u64, len_at: u64) needs { Hw } fails { Errno } {
@@ -455,29 +441,20 @@ fn peer_name_out(s: u64, p: Peer, at: u64, len_at: u64) needs { Hw } fails { Err
 
 /// Its own name, or that of the other side.
 pub fn call_name(fd: u64, at: u64, len_at: u64, other: bool) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try { socket_name_out(socket_of(f)?, other, at, len_at)?; 0 }
-    file_drop(f)
-    unpack(r)?
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try { socket_name_out(socket_of(f)?, other, at, len_at)?; 0 } }?
 }
 
 pub fn call_shutdown(fd: u64, how: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try {
         let s = socket_of(f)?
         if how & 0xffff_ffff > 2 { fail EINVAL }
         if is_unix(s) { unix_shutdown(s, (how & 0xffff_ffff) + 1)? } else { inet_shutdown(s, (how & 0xffff_ffff) + 1)? }
         0
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 pub fn call_sendto(fd: u64, at: u64, len: u64, flags: u64, name: u64, name_len: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try { send_named(f, pieces_one(at, len)?, flags, name, name_len, 0, mut SenderIs { pid: 0, uid: 0, gid: 0, given: false })? }
-    file_drop(f)
-    unpack(r)?
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try { send_named(f, pieces_one(at, len)?, flags, name, name_len, 0, mut SenderIs { pid: 0, uid: 0, gid: 0, given: false })? } }?
 }
 
 /// Credentials a program sent along, instead of its own.
@@ -504,8 +481,7 @@ fn send_named(f: u64, v: Pieces, flags: u64, name: u64, name_len: u64, files: u6
 }
 
 pub fn call_recvfrom(fd: u64, at: u64, len: u64, flags: u64, name: u64, name_len: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try {
         let a = ask_new(ASK_RECEIVE, socket_of(f)?, pieces_one(at, len)?, flags & 0xffff_ffff)
         let r: Result<u64, Errno> = try {
             let n = receive_all(f, mut a)?
@@ -514,9 +490,7 @@ pub fn call_recvfrom(fd: u64, at: u64, len: u64, flags: u64, name: u64, name_len
         }
         receive_end(mut a)
         unpack(r)?
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 /// Let go of what came with a message and nobody took.
@@ -661,7 +635,7 @@ fn extras_out(a: Ask, at: u64, room: u64, flags: u64, mut out: u64) -> u64 needs
             if fd == NONE { break }
             let told: Result<u64, Errno> = try { put_user32(at + used + 16 + given * 4, fd.to_u32())?; 0 }
             if told is .Err(e) {
-                fd_close(fd)
+                fd_undo(fd)
                 fail e
             }
             given += 1
@@ -700,23 +674,18 @@ fn receive_message(f: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errn
 }
 
 pub fn call_sendmsg(fd: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try { send_message(f, at, flags)? }
-    file_drop(f)
-    unpack(r)?
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try { send_message(f, at, flags)? } }?
 }
 
 pub fn call_recvmsg(fd: u64, at: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r: Result<u64, Errno> = try { receive_message(f, at, flags)? }
-    file_drop(f)
-    unpack(r)?
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try { receive_message(f, at, flags)? } }?
 }
 
 /// Several messages with one call: `struct mmsghdr` is a header and how many bytes it moved, 64 bytes.
 pub fn call_many(fd: u64, at: u64, count: u64, flags: u64, time: u64, send: bool) -> u64 needs { Hw } fails { Errno } {
     let end: u64 = if time == 0 { NEVER } else { nanos() + time_in(time)? }
-    let f = fd_file(fd & 0xffff_ffff)?
+    let f_ref = fd_file(fd & 0xffff_ffff)?
+    let f = f_ref.address()
     let n = smaller(count & 0xffff_ffff, 1024)
     let done: u64 = 0
     let more = flags
@@ -731,7 +700,7 @@ pub fn call_many(fd: u64, at: u64, count: u64, flags: u64, time: u64, send: bool
         }
         0
     }
-    file_drop(f)
+    f_ref.release()
     if done != 0 { return done }
     unpack(r)?
 }
@@ -749,27 +718,28 @@ fn time_option(at: u64) -> u64 needs { Hw } fails { Errno } {
 const EDOM: Errno = Errno { code: 33 }
 
 pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
+    let f_ref = fd_file(fd & 0xffff_ffff)?
+    let f = f_ref.address()
     let r: Result<u64, Errno> = try {
         let s = socket_of(f)?
         if level & 0xffff_ffff != SOL_SOCKET {
             if is_unix(s) { fail ENOTSUP }
             // What they can be told so far changes nothing: which groups to hear of, and how strictly to read.
             if !is_inet(s) {
-                file_drop(f)
+                f_ref.release()
                 return 0
             }
             // These may also be a single byte.
             if len & 0xffff_ffff == 0 { fail EINVAL }
             let v = get_user32(at)?.to_u64()
             inet_option_set(s, level & 0xffff_ffff, what & 0xffff_ffff, if len & 0xffff_ffff < 4 { v & 0xff } else { v })?
-            file_drop(f)
+            f_ref.release()
             return 0
         }
         // SO_BINDTODEVICE has a name and no number.
         if what & 0xffff_ffff == 25 {
             socket_tie_named(s, at, len & 0xffff_ffff)?
-            file_drop(f)
+            f_ref.release()
             return 0
         }
         if len & 0xffff_ffff < 4 { fail EINVAL }
@@ -809,7 +779,7 @@ pub fn call_setsockopt(fd: u64, level: u64, what: u64, at: u64, len: u64) -> u64
         }
         0
     }
-    file_drop(f)
+    f_ref.release()
     unpack(r)?
 }
 
@@ -838,7 +808,8 @@ fn socket_tie(s: u64, n: u64) needs { Hw } fails { Errno } {
 }
 
 pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd & 0xffff_ffff)?
+    let f_ref = fd_file(fd & 0xffff_ffff)?
+    let f = f_ref.address()
     let r: Result<u64, Errno> = try {
         let s = socket_of(f)?
         let room = get_user32(len_at)?.to_u64()
@@ -860,7 +831,7 @@ pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> 
             }
             frame_free(page)
             let _ = unpack(r)?
-            file_drop(f)
+            f_ref.release()
             return 0
         }
         if level & 0xffff_ffff != SOL_SOCKET { low = inet_option(s, level & 0xffff_ffff, what & 0xffff_ffff)? } else { match what & 0xffff_ffff {
@@ -917,7 +888,7 @@ pub fn call_getsockopt(fd: u64, level: u64, what: u64, at: u64, len_at: u64) -> 
         frame_free(page)
         unpack(r)?
     }
-    file_drop(f)
+    f_ref.release()
     unpack(r)?
 }
 

@@ -28,21 +28,19 @@ pub fn threads_check(seconds: u64) -> bool needs { Hw } {
     let ok = try {
         for _ in 0..n * 2 {
             let (r, w) = pipe_new(0)?
-            test_start(shared, ROLE_STREAM_OUT, w)?
-            test_start(shared, ROLE_STREAM_IN, r)?
+            test_pair(shared, ROLE_STREAM_OUT, ROLE_STREAM_IN, move r, move w)?
         }
         // One pipe with many at both ends.
         let (r, w) = pipe_new(0)?
-        for i in 0..n {
-            if i != 0 {
-                file_keep(r)
-                file_keep(w)
-            }
-            test_start(shared, ROLE_RECORD_OUT, w)?
-            test_start(shared, ROLE_RECORD_IN, r)?
+        let started = try {
+            for _ in 0..n { test_pair(shared, ROLE_RECORD_OUT, ROLE_RECORD_IN, r.keep(), w.keep())? }
+            0u64
         }
-        for _ in 0..n * 2 { test_start(shared, ROLE_LOCK, 0)? }
-        for _ in 0..n { test_start(shared, ROLE_SLEEP, 0)? }
+        r.release()
+        w.release()
+        let _ = unpack(started)?
+        for _ in 0..n * 2 { test_start(shared, ROLE_LOCK, .None)? }
+        for _ in 0..n { test_start(shared, ROLE_SLEEP, .None)? }
         true
     } catch { Errno { .. } => false }
     if !ok { panic("the thread test couldn't start") }
@@ -83,7 +81,7 @@ pub fn programs_fuzz(seconds: u64) -> bool needs { Hw } {
     let shared = DIRECT + frame()
     Hw.w64(shared + TEST_END, seconds)
     let n = global(V_ONLINE)
-    let ok = try { for _ in 0..n { test_start(shared, ROLE_PROGRAMS, 0)? }; true } catch { Errno { .. } => false }
+    let ok = try { for _ in 0..n { test_start(shared, ROLE_PROGRAMS, .None)? }; true } catch { Errno { .. } => false }
     if !ok { panic("the program fuzzer couldn't start") }
     while Hw.load_acq64(shared + TEST_ENDED) < n {
         sleep_prepare()
@@ -109,11 +107,25 @@ fn programs_test(own: u64, shared: u64) -> u64 needs { Hw } {
     }
 }
 
-/// A frame per thread: its role, file, the shared page, and room for data from byte 1024 on.
-fn test_start(shared: u64, role: u64, file: u64) needs { Hw } fails { Errno } {
+/// Start a writer of `w` and a reader of `r`. Both references go to the threads, also when one can't start.
+fn test_pair(shared: u64, writer: u64, reader: u64, move r: bernel.file.Ref, move w: bernel.file.Ref) needs { Hw } fails { Errno } {
+    match try test_start(shared, writer, .Some(move w)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            r.release()
+            fail e
+        }
+    }
+    test_start(shared, reader, .Some(move r))?
+}
+
+/// A frame per thread: its role, a file slot, the shared page, and room for data from byte 1024 on. The thread
+/// releases the file when it ends. A test that can't start a thread panics, so the frame then stays.
+fn test_start(shared: u64, role: u64, move file: Option<bernel.file.Ref>) needs { Hw } fails { Errno } {
+    // A new frame is zeroed, so the file slot is empty.
     let own = DIRECT + frame()
     Hw.w64(own, role)
-    Hw.w64(own + 8, file)
+    if move file is .Some(f) { bernel.file.put(own + 8, move f, 0) }
     Hw.w64(own + 16, shared)
     Hw.w64(own + 24, own ^ nanos())
     Hw.w64(own + 32, Hw.add64(shared + TEST_WANT, 1))
@@ -122,7 +134,8 @@ fn test_start(shared: u64, role: u64, file: u64) needs { Hw } fails { Errno } {
 
 pub fn thread_test(own: u64) needs { Hw } {
     let shared = Hw.r64(own + 16)
-    let file = Hw.r64(own + 8)
+    let held = bernel.file.take(own + 8)
+    let file = bernel.file.address_of(held)
     let bad = match Hw.r64(own) {
         ROLE_STREAM_OUT => stream_out(own, file, shared),
         ROLE_STREAM_IN => stream_in(own, file, shared),
@@ -132,7 +145,7 @@ pub fn thread_test(own: u64) needs { Hw } {
         ROLE_PROGRAMS => programs_test(own, shared),
         _ => sleep_test(own, shared),
     }
-    if file != 0 { file_drop(file) }
+    bernel.file.release(move held)
     frame_free(own - DIRECT)
     if bad != 0 { let _ = Hw.add64(shared + TEST_BAD, bad) }
     let _ = Hw.add64(shared + TEST_ENDED, 1)

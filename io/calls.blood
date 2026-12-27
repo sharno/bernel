@@ -168,31 +168,41 @@ fn text_end(at: u64, from: u64, to: u64) -> u64 needs { Hw } {
     NONE
 }
 
-/// The open directory a call's descriptor names, held, or 0 for the working directory. It only counts for a path that
-/// doesn't start at the root.
-fn from_file(fd: u64, path: Bytes) -> u64 needs { Hw } fails { Errno } {
-    if fd & 0xffff_ffff == AT_HERE || (path.len != 0 && Hw.r8(path.at) == '/') { return 0 }
-    fd_file(fd & 0xffff_ffff)?
+/// The open directory a call's descriptor names, held, or none for the working directory. It only counts for a path
+/// that doesn't start at the root.
+fn from_file(fd: u64, path: Bytes) -> Option<bernel.file.Ref> needs { Hw } fails { Errno } {
+    if fd & 0xffff_ffff == AT_HERE || (path.len != 0 && Hw.r8(path.at) == '/') { return .None }
+    .Some(fd_file(fd & 0xffff_ffff)?)
+}
+
+/// Walk `path` from the directory `fd` names. The frame of `path` is freed, also on failure.
+fn walk_from(fd: u64, path: Bytes, flags: u64, mut last: Bytes, mut slash: bool) -> Place needs { Hw } fails { Errno } {
+    let from = match try from_file(fd, path) {
+        .Ok(f) => f
+        .Err(e) => {
+            frame_free(path.at - DIRECT)
+            fail e
+        }
+    }
+    let r = try walk(bernel.file.address_of(from), path, flags, mut last, mut slash)
+    bernel.file.release(move from)
+    match r {
+        .Ok(p) => p
+        .Err(e) => {
+            frame_free(path.at - DIRECT)
+            fail e
+        }
+    }
 }
 
 /// Where the path at user address `at` leads, with references.
 fn place_of(fd: u64, at: u64, flags: u64) -> Place needs { Hw } fails { Errno } {
     let path = path_take(at)?
-    let frame = path.at - DIRECT
     let last = path
     let slash = false
-    let from: u64 = 0
-    let r = try {
-        from = from_file(fd, path)?
-        walk(from, path, flags, mut last, mut slash)?
-    } catch { e => {
-        if from != 0 { file_drop(from) }
-        frame_free(frame)
-        fail e
-    } }
-    if from != 0 { file_drop(from) }
-    frame_free(frame)
-    r
+    let p = walk_from(fd, path, flags, mut last, mut slash)?
+    frame_free(path.at - DIRECT)
+    p
 }
 
 /// The directory a new name goes into, or one is taken from: held, and the name in a frame of the caller's.
@@ -204,16 +214,7 @@ fn spot_of(fd: u64, at: u64) -> Spot needs { Hw } fails { Errno } {
     let frame = path.at - DIRECT
     let last = path
     let slash = false
-    let from: u64 = 0
-    let dir = try {
-        from = from_file(fd, path)?
-        walk(from, path, WALK_PARENT, mut last, mut slash)?
-    } catch { e => {
-        if from != 0 { file_drop(from) }
-        frame_free(frame)
-        fail e
-    } }
-    if from != 0 { file_drop(from) }
+    let dir = walk_from(fd, path, WALK_PARENT, mut last, mut slash)?
     // Who changes names counts like who has a file open for writing, or the disk could be made read-only in the middle.
     mount_writer(dir.mount, 1)
     Spot { dir, name: last, slash, frame }
@@ -231,19 +232,45 @@ fn is_dots(t: Bytes) -> bool needs { Hw } {
     t.len <= 2 && Hw.r8(t.at) == '.' && Hw.r8(t.at + t.len - 1) == '.'
 }
 
-/// The place of a call that may also mean its descriptor itself, with `AT_EMPTY_PATH`.
-fn place_or_file(fd: u64, at: u64, flags: u64, mut file: u64) -> Place needs { Hw } fails { Errno } {
-    file = 0
+/// What a call names that may also mean its descriptor itself, with `AT_EMPTY_PATH`. Both hold references.
+linear enum PathOrFile {
+    Named { place: Place }
+    Open { file: bernel.file.Ref }
+}
+
+/// The open file of a target, or 0 when it is a place.
+fn target_file(t: PathOrFile) -> u64 {
+    match t {
+        .Open { file } => file.address()
+        .Named { .. } => 0
+    }
+}
+
+/// The node `t` is about: for an open file, the one of its name, or 0 without one.
+fn target_node(t: PathOrFile) -> u64 needs { Hw } {
+    match t {
+        .Open { file } => file_named(file.address())
+        .Named { place } => node_of(place)
+    }
+}
+
+fn target_let_go(move t: PathOrFile) needs { Hw } {
+    match move t {
+        .Open { file } => file.release()
+        .Named { place } => place_let_go(place)
+    }
+}
+
+fn place_or_file(fd: u64, at: u64, flags: u64) -> PathOrFile needs { Hw } fails { Errno } {
     if flags & AT_EMPTY_PATH != 0 {
         let page = path_take(at)?
         frame_free(page.at - DIRECT)
         if page.len == 0 {
-            if fd & 0xffff_ffff == AT_HERE { return place_dot()? }
-            file = fd_file(fd & 0xffff_ffff)?
-            return Place { mount: 0, name: 0 }
+            if fd & 0xffff_ffff == AT_HERE { return .Named { place: place_dot()? } }
+            return .Open { file: fd_file(fd & 0xffff_ffff)? }
         }
     }
-    place_of(fd, at, if flags & AT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })?
+    .Named { place: place_of(fd, at, if flags & AT_NOFOLLOW != 0 { 0 } else { WALK_FOLLOW })? }
 }
 
 /// The place an open file was opened at, held. Without a name for what never had one.
@@ -276,25 +303,28 @@ fn node_of(p: Place) -> u64 needs { Hw } { Hw.r64(p.name + NM_NODE) }
 
 fn call_open(fd: u64, at: u64, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
     let path = path_take(at)?
-    let from: u64 = 0
-    let r: Result<u64, Errno> = try {
-        from = from_file(fd, path)?
-        open_path(from, path, flags & 0xffff_ffff, mode)?
+    let from = match try from_file(fd, path) {
+        .Ok(f) => f
+        .Err(e) => {
+            frame_free(path.at - DIRECT)
+            fail e
+        }
     }
-    if from != 0 { file_drop(from) }
+    let r = try open_path(bernel.file.address_of(from), path, flags & 0xffff_ffff, mode)
+    bernel.file.release(move from)
     frame_free(path.at - DIRECT)
-    fd_new(unpack(r)?, 0, flags & O_CLOEXEC != 0)?
+    fd_new(bernel.file.unpack(move r)?, 0, flags & O_CLOEXEC != 0)?
 }
 
 /// `open` for the kernel itself, from the running process's places. The name is copied.
-pub fn path_open(name: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn path_open(name: Bytes, flags: u64, mode: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     if name.len >= PAGE { fail ENAMETOOLONG }
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     Hw.copy(DIRECT + page, name.at, name.len)
-    let r: Result<u64, Errno> = try { open_path(0, Bytes { at: DIRECT + page, len: name.len }, flags, mode)? }
+    let r = try open_path(0, Bytes { at: DIRECT + page, len: name.len }, flags, mode)
     frame_free(page)
-    unpack(r)?
+    bernel.file.unpack(move r)?
 }
 
 fn call_watch_add(fd: u64, at: u64, wants: u64) -> u64 needs { Hw } fails { Errno } {
@@ -304,16 +334,17 @@ fn call_watch_add(fd: u64, at: u64, wants: u64) -> u64 needs { Hw } fails { Errn
     unpack(r)?
 }
 
-fn open_path(from: u64, path: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+fn open_path(from: u64, path: Bytes, flags: u64, mode: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     let f = open_walk(from, path, flags, mode)?
     if watching() {
-        told_file(f, IN_OPEN)
-        if open_of(f) != 0 && Hw.r64(open_of(f) + OP_CUT) != 0 { told_file(f, IN_MODIFY) }
+        let a = f.address()
+        told_file(a, IN_OPEN)
+        if open_of(a) != 0 && Hw.r64(open_of(a) + OP_CUT) != 0 { told_file(a, IN_MODIFY) }
     }
     f
 }
 
-fn open_walk(from: u64, path: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+fn open_walk(from: u64, path: Bytes, flags: u64, mode: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     let last = path
     let slash = false
     let follow: u64 = if flags & 0x2_0000 != 0 || flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { 0 } else { WALK_FOLLOW }
@@ -327,12 +358,12 @@ fn open_walk(from: u64, path: Bytes, flags: u64, mode: u64) -> u64 needs { Hw } 
     if copy == 0 { fail ENOMEM }
     Hw.copy(DIRECT + copy, path.at, path.len)
     let again = Bytes { at: DIRECT + copy, len: path.len }
-    let r: Result<u64, Errno> = try { open_or_make(from, path, again, follow, flags, mode)? }
+    let r = try open_or_make(from, path, again, follow, flags, mode)
     frame_free(copy)
-    unpack(r)?
+    bernel.file.unpack(move r)?
 }
 
-fn open_or_make(from: u64, path: Bytes, again: Bytes, follow: u64, flags: u64, mode: u64) -> u64 needs { Hw } fails { Errno } {
+fn open_or_make(from: u64, path: Bytes, again: Bytes, follow: u64, flags: u64, mode: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     let last = path
     let slash = false
     let there: Result<Place, Errno> = try { walk(from, path, follow | WALK_ABSENT, mut last, mut slash)? }
@@ -348,10 +379,10 @@ fn open_or_make(from: u64, path: Bytes, again: Bytes, follow: u64, flags: u64, m
         let dir = Place { mount: p.mount, name: Hw.r64(p.name + NM_PARENT) }
         let made = false
         mount_writer(p.mount, 1)
-        let r: Result<u64, Errno> = try { open_make(dir, name_text(p.name), flags, mode, mut made)? }
+        let r = try open_make(dir, name_text(p.name), flags, mode, mut made)
         mount_writer(p.mount, NONE)
         place_let_go(p)
-        return unpack(r)?
+        return bernel.file.unpack(move r)?
     }
     if there is .Err(e) && e.code != ENOENT.code { fail e }
     // Either a directory is missing, or the path ends in a slash. Find out which.
@@ -362,7 +393,7 @@ fn open_or_make(from: u64, path: Bytes, again: Bytes, follow: u64, flags: u64, m
 }
 
 /// Make a file called `t` in `dir`, or open the one that appeared meanwhile.
-fn open_make(dir: Place, t: Bytes, flags: u64, mode: u64, mut made: bool) -> u64 needs { Hw } fails { Errno } {
+fn open_make(dir: Place, t: Bytes, flags: u64, mode: u64, mut made: bool) -> bernel.file.Ref needs { Hw } fails { Errno } {
     let d = node_of(dir)
     mutex_lock(d + N_LOCK)
     let r: Result<u64, Errno> = try {
@@ -453,16 +484,18 @@ fn call_symlink(target: u64, fd: u64, at: u64) -> u64 needs { Hw } fails { Errno
 fn call_link(from: u64, at: u64, fd: u64, to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     if flags & ((AT_FOLLOW | AT_EMPTY_PATH) ^ NONE) != 0 { fail EINVAL }
     // Here a link itself is meant unless it says otherwise.
-    let f: u64 = 0
-    let p = place_or_file(from, at, (flags & AT_EMPTY_PATH) | (if flags & AT_FOLLOW != 0 { 0 } else { AT_NOFOLLOW }), mut f)?
-    if f != 0 {
-        p = place_of_file(f)
-        file_drop(f)
-        if p.name == 0 { fail EXDEV }
-        // Whoever was only handed the open file gets no name for it.
-        if file_uid() != 0 && !owns(node_of(p)) {
-            place_let_go(p)
-            fail ENOENT
+    let p = match move place_or_file(from, at, (flags & AT_EMPTY_PATH) | (if flags & AT_FOLLOW != 0 { 0 } else { AT_NOFOLLOW }))? {
+        .Named { place } => place
+        .Open { file } => {
+            let p = place_of_file(file.address())
+            file.release()
+            if p.name == 0 { fail EXDEV }
+            // Whoever was only handed the open file gets no name for it.
+            if file_uid() != 0 && !owns(node_of(p)) {
+                place_let_go(p)
+                fail ENOENT
+            }
+            p
         }
     }
     let r: Result<u64, Errno> = try {
@@ -790,15 +823,12 @@ fn call_chdir(at: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 fn call_fchdir(fd: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd) { f => try {
         let p = file_place(f)?
         if !may(node_of(p), MAY_SEARCH) { fail EACCES }
         place_set(p, false)?
         0
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 // ---- what a file is
@@ -819,15 +849,24 @@ fn bare_of(f: u64) -> Bare needs { Hw } {
 }
 
 /// [[place_or_file]] for who only wants to know about it: a link in `/proc` to a file without a path leads to that file.
-fn place_or_bare(fd: u64, at: u64, flags: u64, mut file: u64) -> Place needs { Hw } fails { Errno } {
-    let p = place_or_file(fd, at, flags, mut file)?
-    if file != 0 || flags & AT_NOFOLLOW != 0 { return p }
-    // The walk ends at such a link itself.
-    let bare = try proc_bare(node_of(p))
-    if bare is .Ok(f) && f == 0 { return p }
-    place_let_go(p)
-    file = unpack(bare)?
-    Place { mount: 0, name: 0 }
+fn place_or_bare(fd: u64, at: u64, flags: u64) -> PathOrFile needs { Hw } fails { Errno } {
+    let t = place_or_file(fd, at, flags)?
+    if flags & AT_NOFOLLOW != 0 { return t }
+    match move t {
+        .Open { file } => .Open { file }
+        // The walk ends at such a link itself.
+        .Named { place } => match move try proc_bare(node_of(place)) {
+            .Ok(.None) => .Named { place }
+            .Ok(.Some(file)) => {
+                place_let_go(place)
+                .Open { file }
+            }
+            .Err(e) => {
+                place_let_go(place)
+                fail e
+            }
+        }
+    }
 }
 
 fn stat_out(n: u64, f: u64, to: u64) needs { Hw } fails { Errno } {
@@ -877,33 +916,24 @@ fn stat_time(at: u64, t: u64) needs { Hw } {
 
 fn call_stat(fd: u64, at: u64, to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     if flags & ((AT_NOFOLLOW | AT_EMPTY_PATH | 0x800) ^ NONE) != 0 { fail EINVAL }
-    let f: u64 = 0
-    let p = place_or_bare(fd, at, flags, mut f)?
-    if f != 0 {
-        let r: Result<u64, Errno> = try { stat_out(file_named(f), f, to)?; 0 }
-        file_drop(f)
-        return unpack(r)?
-    }
-    let r: Result<u64, Errno> = try { stat_out(node_of(p), 0, to)?; 0 }
-    place_let_go(p)
+    let t = place_or_bare(fd, at, flags)?
+    let r = try { stat_out(target_node(t), target_file(t), to)?; 0u64 }
+    target_let_go(move t)
     unpack(r)?
 }
 
 fn call_fstat(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try { stat_out(file_named(f), f, to)?; 0 }
-    file_drop(f)
-    unpack(r)?
+    bernel.file.with_fd(fd) { f => try { stat_out(file_named(f), f, to)?; 0 } }?
 }
 
 /// Only an empty list is supported. Both a size query and a read then return
 /// zero without touching the caller's buffer.
 fn call_flistxattr(fd: u64) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
-    let kind = file_kind(f)
-    let n = file_node(f)
+    let kind = file_kind(f.address())
+    let n = file_node(f.address())
     let empty = kind == KIND_FILE && n != 0 && node_kind(n) == S_IFREG && fs_no_xattrs(n)
-    file_drop(f)
+    f.release()
     if kind == KIND_PATH { fail EBADF }
     if !empty { fail ENOTSUP }
     0
@@ -916,12 +946,12 @@ fn file_named(f: u64) -> u64 needs { Hw } {
 }
 
 fn call_statx(fd: u64, at: u64, flags: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
-    let f: u64 = 0
-    let p = place_or_bare(fd, at, flags, mut f)?
+    let t = place_or_bare(fd, at, flags)?
+    let f = target_file(t)
+    let n = target_node(t)
     let page = frame_try()
     let r: Result<u64, Errno> = try {
         if page == 0 { fail ENOMEM }
-        let n = if f != 0 { file_named(f) } else { node_of(p) }
         if n != 0 { statx_fill(DIRECT + page, n) } else {
             let s = DIRECT + page
             let b = bare_of(f)
@@ -938,7 +968,7 @@ fn call_statx(fd: u64, at: u64, flags: u64, to: u64) -> u64 needs { Hw } fails {
         0
     }
     if page != 0 { frame_free(page) }
-    if f != 0 { file_drop(f) } else { place_let_go(p) }
+    target_let_go(move t)
     unpack(r)?
 }
 
@@ -975,13 +1005,15 @@ fn call_access(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fail
 }
 
 fn access_ask(fd: u64, at: u64, want: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let f: u64 = 0
-    let p = place_or_file(fd, at, flags, mut f)?
-    if f != 0 {
-        p = place_of_file(f)
-        file_drop(f)
-        // A pipe or a socket belongs to who made it.
-        if p.name == 0 { return 0 }
+    let p = match move place_or_file(fd, at, flags)? {
+        .Named { place } => place
+        .Open { file } => {
+            let p = place_of_file(file.address())
+            file.release()
+            // A pipe or a socket belongs to who made it.
+            if p.name == 0 { return 0 }
+            p
+        }
     }
     let n = node_of(p)
     let ok = may(n, want)
@@ -1047,12 +1079,13 @@ fn attributes_set(n: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno 
 }
 
 fn attributes_at(fd: u64, at: u64, flags: u64, what: u64, x: u64, y: u64) -> u64 needs { Hw } fails { Errno } {
-    let f: u64 = 0
-    let p = place_or_file(fd, at, flags, mut f)?
-    if f != 0 {
-        let r: Result<u64, Errno> = try { attributes_file(f, what, x, y)?; 0 }
-        file_drop(f)
-        return unpack(r)?
+    let p = match move place_or_file(fd, at, flags)? {
+        .Named { place } => place
+        .Open { file } => {
+            let r: Result<u64, Errno> = try { attributes_file(file.address(), what, x, y)?; 0 }
+            file.release()
+            return unpack(r)?
+        }
     }
     let r: Result<u64, Errno> = try { attributes(p.mount, node_of(p), what, x, y)?; 0 }
     if r is .Ok(_) { told_name(p.name, node_of(p), attributes_told(what, x, y)) }
@@ -1067,11 +1100,11 @@ fn attributes_file(f: u64, what: u64, x: u64, y: u64) needs { Hw } fails { Errno
 }
 
 fn attributes_fd(fd: u64, what: u64, x: u64, y: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try { attributes_file(f, what, x, y)?; 0 }
-    if r is .Ok(_) { told_file(f, attributes_told(what, x, y)) }
-    file_drop(f)
-    unpack(r)?
+    bernel.file.with_fd(fd) { f => try {
+        attributes_file(f, what, x, y)?
+        told_file(f, attributes_told(what, x, y))
+        0
+    } }?
 }
 
 /// Which event a change of attributes is: one time alone counts as reading or writing.
@@ -1151,8 +1184,7 @@ fn call_truncate(at: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
 
 fn call_ftruncate(fd: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
     if size >= 1 << 63 { fail EINVAL }
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd) { f => try {
         // Files that are only made up have no length to change, and don't mind.
         if file_flags(f) & 3 == 0 || (file_kind(f) != KIND_FILE && file_kind(f) != KIND_PROC) { fail EINVAL }
         if file_kind(f) == KIND_FILE {
@@ -1160,30 +1192,23 @@ fn call_ftruncate(fd: u64, size: u64) -> u64 needs { Hw } fails { Errno } {
             told_file(f, IN_MODIFY)
         }
         0
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 // ---- an open file's place
 
 fn call_seek(fd: u64, by: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
-        if file_kind(f) == KIND_NOTIFY {
-            // It has no position, but that is no error, as on Linux.
-            file_drop(f)
-            return 0
+    bernel.file.with_fd(fd) { f => try {
+        // A notify file has no position, but that is no error, as on Linux.
+        if file_kind(f) == KIND_NOTIFY { 0 } else {
+            if file_kind(f) != KIND_DIRECTORY && !kind_has_position(f) { fail ESPIPE }
+            mutex_lock(f + O_LOCK)
+            let r: Result<u64, Errno> = try { seek_to(f, by, from)? }
+            if r is .Ok(n) { Hw.w64(f + O_POSITION, n) }
+            mutex_unlock(f + O_LOCK)
+            unpack(r)?
         }
-        if file_kind(f) != KIND_DIRECTORY && !kind_has_position(f) { fail ESPIPE }
-        mutex_lock(f + O_LOCK)
-        let r: Result<u64, Errno> = try { seek_to(f, by, from)? }
-        if r is .Ok(n) { Hw.w64(f + O_POSITION, n) }
-        mutex_unlock(f + O_LOCK)
-        unpack(r)?
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 @overflow(wrap)
@@ -1208,17 +1233,14 @@ fn seek_to(f: u64, by: u64, from: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 fn call_getdents(fd: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd) { f => try {
         if file_kind(f) != KIND_DIRECTORY { fail ENOTDIR }
         mutex_lock(f + O_LOCK)
         let r: Result<u64, Errno> = try { list_names(f, to, room & 0xffff_ffff)? }
         mutex_unlock(f + O_LOCK)
         if r is .Ok(_) { told_file(f, IN_ACCESS) }
         unpack(r)?
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 fn list_names(f: u64, to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
@@ -1284,23 +1306,20 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
         0x5421 => {
             let on = get_user32(at)? != 0
             let f = fd_file(fd)?
-            let _ = if on { Hw.or64(f + O_FLAGS, O_NONBLOCK) } else { Hw.and64(f + O_FLAGS, O_NONBLOCK ^ NONE) }
-            file_drop(f)
+            let a = f.address()
+            let _ = if on { Hw.or64(a + O_FLAGS, O_NONBLOCK) } else { Hw.and64(a + O_FLAGS, O_NONBLOCK ^ NONE) }
+            f.release()
             return 0
         }
         _ => {}
     }
-    let f = fd_file(fd)?
-    if file_kind(f) == KIND_TERMINAL || file_kind(f) == KIND_PTY {
-        let r = try { terminal_control(f, what, at)? }
-        file_drop(f)
-        return unpack(r)?
-    }
-    if file_kind(f) == KIND_SOCKET {
-        let r: Result<u64, Errno> = try { socket_ioctl(f, what, at)? }
-        file_drop(f)
-        return unpack(r)?
-    }
+    bernel.file.with_fd(fd) { f => try { ioctl_file(f, what, at)? } }?
+}
+
+/// The part of [[call_ioctl]] that depends on the kind of file.
+fn ioctl_file(f: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
+    if file_kind(f) == KIND_TERMINAL || file_kind(f) == KIND_PTY { return terminal_control(f, what, at)? }
+    if file_kind(f) == KIND_SOCKET { return socket_ioctl(f, what, at)? }
     let kind = file_kind(f)
     if what & 0xffff_ffff == 0x541b && (kind == KIND_NOTIFY || kind == KIND_PIPE || kind == KIND_FIFO) {
         let left = match kind {
@@ -1308,18 +1327,13 @@ fn call_ioctl(fd: u64, what: u64, at: u64) -> u64 needs { Hw } fails { Errno } {
             KIND_PIPE => pipe_waiting(file_data(f)),
             _ => pipe_waiting(fifo_pipe(f)),
         }
-        file_drop(f)
         put_user32(at, left.to_u32())?
         return 0
     }
     let n = file_node(f)
-    if n == 0 || node_kind(n) != S_IFBLK {
-        file_drop(f)
-        fail ENOTTY
-    }
-    let r: Result<u64, Errno> = try { disk_control(n, what & 0xffff_ffff, at)?; 0 }
-    file_drop(f)
-    unpack(r)?
+    if n == 0 || node_kind(n) != S_IFBLK { fail ENOTTY }
+    disk_control(n, what & 0xffff_ffff, at)?
+    0
 }
 
 /// What programs that make file systems and tables ask of a disk.
@@ -1349,15 +1363,12 @@ fn disk_control(n: u64, what: u64, at: u64) needs { Hw } fails { Errno } {
 // ---- safe on the disk
 
 fn call_fsync(fd: u64, only_data: bool) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd) { f => try {
         let n = file_node(f)
         if n == 0 { fail EINVAL }
         fs_sync_node(n, only_data)?
         0
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 fn call_sync() -> u64 needs { Hw } {
@@ -1378,14 +1389,11 @@ pub fn everything_sync() needs { Hw } {
 }
 
 fn call_syncfs(fd: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd) { f => try {
         let n = file_named(f)
         if n != 0 { fs_sync_all(Hw.r64(n + N_FS), f)? }
         0
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 // ---- file systems
@@ -1412,15 +1420,12 @@ fn call_statfs(at: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
 }
 
 fn call_fstatfs(fd: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd) { f => try {
         let n = file_named(f)
         if n == 0 { fail ENOSYS }
         statfs_out(Hw.r64(n + N_FS), to)?
         0
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 pub fn bytes_are(b: Bytes, s: str) -> bool needs { Hw } {

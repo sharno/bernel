@@ -35,17 +35,29 @@ pub const PIPE_MOST: u64 = 0x10_0000
 const PIPE_BUF: u64 = 4096
 
 /// The two ends of a new pipe: reading, writing.
-pub fn pipe_new(flags: u64) -> (u64, u64) needs { Hw } fails { Errno } {
+pub fn pipe_new(flags: u64) -> (bernel.file.Ref, bernel.file.Ref) needs { Hw } fails { Errno } {
     let p = pipe_bare()?
     Hw.w64(p + P_READERS, 1)
     Hw.w64(p + P_WRITERS, 1)
     Hw.w64(p + P_ENDS, 2)
-    let r = try file_new(KIND_PIPE, p, flags & O_NONBLOCK)
-    let w = try file_new(KIND_PIPE, p, (flags & O_NONBLOCK) | O_WRONLY)
-    if r is .Ok(a) && w is .Ok(b) { return (a, b) }
-    if r is .Ok(a) { file_drop(a) } else { pipe_close(p, false) }
-    if w is .Ok(b) { file_drop(b) } else { pipe_close(p, true) }
-    fail ENOMEM
+    // Each end that has no file yet is closed by hand. One that has is closed by releasing it.
+    let r = match try bernel.file.new(KIND_PIPE, p, flags & O_NONBLOCK) {
+        .Ok(f) => f
+        .Err(_) => {
+            pipe_close(p, false)
+            pipe_close(p, true)
+            fail ENOMEM
+        }
+    }
+    let w = match try bernel.file.new(KIND_PIPE, p, (flags & O_NONBLOCK) | O_WRONLY) {
+        .Ok(f) => f
+        .Err(_) => {
+            r.release()
+            pipe_close(p, true)
+            fail ENOMEM
+        }
+    }
+    (r, w)
 }
 
 // ---- for a pipe with a name, see `io/fifo.blood`: it has no ends at first, and they come and go
@@ -304,7 +316,7 @@ fn pipe_frames_free(p: u64) needs { Hw } {
 }
 
 /// Open one side of a pipe once more, for who opens `/proc/self/fd/N`. The caller holds a file of it.
-pub fn pipe_again(p: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn pipe_again(p: u64, flags: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     // Both sides in one file would need two queues to wait in.
     if flags & 3 == O_RDWR { fail EINVAL }
     let write = flags & 3 == O_WRONLY
@@ -313,12 +325,13 @@ pub fn pipe_again(p: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     Hw.store_rel64(side, Hw.r64(side) + 1)
     let _ = Hw.add64(p + P_ENDS, 1)
     mutex_unlock(p + P_MUTEX)
-    let f = try file_new(KIND_PIPE, p, flags & (O_NONBLOCK | O_WRONLY))
-    if f is .Err(e) {
-        pipe_close(p, write)
-        fail e
+    match move try bernel.file.new(KIND_PIPE, p, flags & (O_NONBLOCK | O_WRONLY)) {
+        .Ok(f) => f
+        .Err(e) => {
+            pipe_close(p, write)
+            fail e
+        }
     }
-    unpack(f)?
 }
 
 /// One end closed. The other side learns it, and the last one frees the pipe.

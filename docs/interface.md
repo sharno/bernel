@@ -4,7 +4,7 @@ For whoever writes `io/`: devices, file systems, sockets, terminals. `kernel/` i
 
 ## An open file
 
-`kernel/file.blood`. A file is its address. `file_new(kind, data, flags)` makes one with a single reference, `file_keep` and `file_drop` count, and the last drop calls `kind_close`. `data` is yours: the address of your own object, or a number.
+`kernel/file.blood` and `kernel/ref.blood`. A file is its address, and a reference to it is a linear `bernel.file.Ref`. `bernel.file.new(kind, data, flags)` makes a file with a single reference. `f.keep()` makes another and `f.release()` gives one up, and the last release calls `kind_close`. `f.address()` is the file while you hold `f`. `data` is yours: the address of your own object, or a number. A reference kept in your object goes in with `bernel.file.put` and comes out with `bernel.file.take`.
 
 A kind is a number in `io/kinds.blood` with an arm in each function there it needs:
 

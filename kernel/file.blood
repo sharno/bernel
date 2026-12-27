@@ -5,7 +5,6 @@
 /// operations and wait their own way.
 namespace bernel
 
-const O_COUNT: u64 = 0
 pub const O_KIND: u64 = 24
 /// `O_NONBLOCK` and the rest, as `open` takes them.
 pub const O_FLAGS: u64 = 32
@@ -60,26 +59,6 @@ pub fn unpack(r: Result<u64, Errno>) -> u64 fails { Errno } {
 }
 
 // ---- open files
-
-/// A file with one reference.
-pub fn file_new(kind: u64, data: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = object_new(K_FILE)?
-    Hw.w64(f + O_COUNT, 1)
-    Hw.w64(f + O_KIND, kind)
-    Hw.w64(f + O_DATA, data)
-    Hw.w64(f + O_FLAGS, flags)
-    f
-}
-
-pub fn file_keep(f: u64) needs { Hw } { let _ = Hw.add64(f + O_COUNT, 1) }
-
-/// Give up a reference. The last one closes the file.
-pub fn file_drop(f: u64) needs { Hw } {
-    if Hw.add64(f + O_COUNT, 0xffff_ffff_ffff_ffff) != 1 { return }
-    if Hw.vr64(f + O_WATCHED) != 0 { watched_file_ends(f) }
-    kind_close(f)
-    object_free(K_FILE, f)
-}
 
 @inline
 pub fn file_kind(f: u64) -> u64 needs { Hw } { Hw.r64(f + O_KIND) }
@@ -177,3 +156,4 @@ pub fn file_move(f: u64, whole: Buf, at: u64, write: bool) -> u64 needs { Hw } f
     }
     done
 }
+

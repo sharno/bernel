@@ -8,7 +8,7 @@ fn fifo_reads(f: u64) -> bool needs { Hw } { file_flags(f) & 3 != O_WRONLY }
 fn fifo_writes(f: u64) -> bool needs { Hw } { file_flags(f) & 3 != 0 }
 
 /// Open it. As with [[open_file]], the references of `at` are taken over when this succeeds, and only then.
-pub fn fifo_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn fifo_open(at: Place, n: u64, flags: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     let access = flags & 3
     let read = access != O_WRONLY
     let write = access != 0
@@ -16,7 +16,7 @@ pub fn fifo_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errn
     // The node's mutex keeps the pipe from going while an end is added, or from being made twice.
     mutex_lock(n + N_LOCK)
     let before: u64 = 0
-    let r: Result<u64, Errno> = try {
+    let r = try {
         let p = Hw.r64(n + N_PIPE)
         // Nobody would ever read it.
         if now && !read && (p == 0 || !pipe_has(p, false)) { fail ENXIO }
@@ -28,18 +28,18 @@ pub fn fifo_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errn
         } }
         Hw.w64(n + N_PIPE, p)
         before = pipe_opened(p, !write)
-        Hw.w64(file_data(f) + OP_WRITERS, if now && read && !write && !pipe_has(p, true) { before } else { NONE })
+        Hw.w64(file_data(f.address()) + OP_WRITERS, if now && read && !write && !pipe_has(p, true) { before } else { NONE })
         pipe_join(p, read, write)
         f
     }
     mutex_unlock(n + N_LOCK)
-    let f = unpack(r)?
+    let f = bernel.file.unpack(move r)?
     if now || read && write { return f }
     let p = Hw.r64(n + N_PIPE)
     if !fifo_wait(p, write, before) {
         // The caller still has its references to the place.
         place_hold(at)
-        file_drop(f)
+        f.release()
         fail RESTART
     }
     f

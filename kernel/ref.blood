@@ -1,0 +1,121 @@
+/// References to open files. An open file stays until its last reference is released.
+///
+/// A [[Ref]] is one reference. It is linear, so each must be given up exactly once: by [[Ref.release]], by
+/// [[put]] into a slot, or by a function that takes it with `move`. Only this namespace can make or unpack one, and only
+/// it changes the count, so the rest of the kernel can't lose a reference, release one twice, or release one it never had.
+/// Blood lets any file that names a namespace be at home in it, so `test/contracts` checks that only this file and its
+/// tests do.
+///
+/// The kernel keeps references in its own memory too: descriptor tables, poll entries, areas, messages in flight. There
+/// a reference is a plain word. [[put]] fills an empty slot and [[take]] empties one, and they are the only way across.
+/// The types can't follow a reference through memory, so code that writes such a slot with `Hw` directly is not checked.
+namespace bernel.file
+
+priv const O_COUNT: u64 = 0
+/// File addresses are 8-byte aligned, so a slot keeps up to three flag bits beside one.
+priv const TAG_BITS: u64 = 7
+
+pub linear struct Ref { priv address: u64 }
+
+/// A new open file with one reference.
+pub fn new(kind: u64, data: u64, flags: u64) -> Ref needs { bernel.Hw } fails { bernel.Errno } {
+    let f = bernel.object_new(bernel.K_FILE)?
+    if f & TAG_BITS != 0 { bernel.panic("an open file is not 8-byte aligned") }
+    bernel.Hw.w64(f + O_COUNT, 1)
+    bernel.Hw.w64(f + bernel.O_KIND, kind)
+    bernel.Hw.w64(f + bernel.O_DATA, data)
+    bernel.Hw.w64(f + bernel.O_FLAGS, flags)
+    Ref { address: f }
+}
+
+/// The file, to use while the reference is held.
+pub fn Ref.address(f: Ref) -> u64 { f.address }
+
+/// Another reference to the same file.
+pub fn Ref.keep(f: Ref) -> Ref needs { bernel.Hw } { share(f.address) }
+
+/// Give up the reference. The last one closes the file.
+pub fn Ref.release(move f: Ref) needs { bernel.Hw } {
+    let Ref { address } = move f
+    if bernel.Hw.add64(address + O_COUNT, 0xffff_ffff_ffff_ffff) != 1 { return }
+    if bernel.Hw.vr64(address + bernel.O_WATCHED) != 0 { bernel.watched_file_ends(address) }
+    bernel.kind_close(address)
+    bernel.object_free(bernel.K_FILE, address)
+}
+
+/// Release the reference, if there is one.
+pub fn release(move f: Option<Ref>) needs { bernel.Hw } {
+    if move f is .Some(held) { held.release() }
+}
+
+/// The reference in `r`, or its failure.
+pub fn unpack(move r: Result<Ref, bernel.Errno>) -> Ref fails { bernel.Errno } {
+    match move r {
+        .Ok(f) => f
+        .Err(e) => fail e
+    }
+}
+
+/// The file of a reference that may be absent, or 0, for calls that take 0 as "none".
+pub fn address_of(f: Option<Ref>) -> u64 {
+    match f {
+        .Some(held) => held.address
+        .None => 0
+    }
+}
+
+/// A new reference to a file the caller can show is alive: it holds a reference, or the lock of a slot that does.
+///
+/// This can't unbalance the count: the reference it makes is linear and gives the count back exactly once. Taking
+/// [[take]] from a word that [[put]] never filled is what could.
+pub fn share(address: u64) -> Ref needs { bernel.Hw } {
+    let _ = bernel.Hw.add64(address + O_COUNT, 1)
+    Ref { address }
+}
+
+/// How many references the file has. Only a hint unless the caller holds every way to a new one.
+pub fn references(address: u64) -> u64 needs { bernel.Hw } { bernel.Hw.vr64(address + O_COUNT) }
+
+/// Run `body` with the file behind `fd`, holding a reference for the whole call.
+@inline
+pub fn with_fd<T>(fd: u64, body: u64 -> Result<T, bernel.Errno>) -> T needs { bernel.Hw } fails { bernel.Errno } {
+    let f = bernel.fd_file(fd)?
+    let r = body(f.address)
+    f.release()
+    match r { .Ok(v) => v, .Err(e) => fail e }
+}
+
+// ---- slots: words in kernel memory that hold a reference, or 0
+
+/// Move `f` into the empty slot at `at`, with `tag` in the bits beside it.
+pub fn put(at: u64, move f: Ref, tag: u64) needs { bernel.Hw } {
+    if tag & TAG_BITS != tag { bernel.panic("a file slot tag has more than three bits") }
+    let Ref { address } = move f
+    if bernel.Hw.swap64(at, address | tag) != 0 { bernel.panic("a file slot was filled twice") }
+}
+
+/// Empty the slot at `at` and take the reference it held.
+pub fn take(at: u64) -> Option<Ref> needs { bernel.Hw } {
+    let word = bernel.Hw.swap64(at, 0)
+    if word == 0 { .None } else { .Some(Ref { address: word & (TAG_BITS ^ 0xffff_ffff_ffff_ffff) }) }
+}
+
+/// The file in the slot at `at`, or 0, to use while the slot can't change.
+pub fn peek(at: u64) -> u64 needs { bernel.Hw } { bernel.Hw.r64(at) & (TAG_BITS ^ 0xffff_ffff_ffff_ffff) }
+
+/// The flag bits of the slot at `at`.
+pub fn tag(at: u64) -> u64 needs { bernel.Hw } { bernel.Hw.r64(at) & TAG_BITS }
+
+/// Change the flag bits of a filled slot.
+pub fn retag(at: u64, tag: u64) needs { bernel.Hw } {
+    if tag & TAG_BITS != tag { bernel.panic("a file slot tag has more than three bits") }
+    let word = bernel.Hw.r64(at)
+    if word == 0 { bernel.panic("an empty file slot got a tag") }
+    bernel.Hw.w64(at, (word & (TAG_BITS ^ 0xffff_ffff_ffff_ffff)) | tag)
+}
+
+/// A new reference to the file in the slot at `at`. The caller holds the lock that keeps the slot.
+pub fn keep_at(at: u64) -> Option<Ref> needs { bernel.Hw } {
+    let address = peek(at)
+    if address == 0 { .None } else { .Some(share(address)) }
+}

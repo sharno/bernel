@@ -39,10 +39,10 @@ pub fn barrier(what: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
 fn memory_fill(from: u64, to: u64, write_too: bool, refused: Errno) needs { Hw } fails { Errno } {
     let space = this_space()
     let at = from
-    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
     while at < to {
-        if !space_area_after(space, at, mut a) { fail ENOMEM }
-        if a.file != 0 { file_drop(a.file) }
+        let .Some(seen) = space_area_after(space, at) else { fail ENOMEM }
+        let AreaSeen { area: a, file } = move seen
+        bernel.file.release(move file)
         if a.from > at { fail ENOMEM }
         let write = write_too || (a.prot & PROT_WRITE != 0 && a.shared == 0)
         let end = smaller(a.to, to)
@@ -75,9 +75,10 @@ pub fn memory_keep_all(what: u64) needs { Hw } fails { Errno } {
     space_keep_all(this_space(), what)
     if what & 1 == 0 || what & 4 != 0 { return }
     let at: u64 = 0
-    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
-    while space_area_after(this_space(), at, mut a) {
-        if a.file != 0 { file_drop(a.file) }
+    while true {
+        let .Some(seen) = space_area_after(this_space(), at) else { return }
+        let AreaSeen { area: a, file } = move seen
+        bernel.file.release(move file)
         // Of the stack only what is in use. It is mapped as large as it may ever get.
         if a.to != STACK_END { let _ = try { memory_fill(a.from, a.to, false, ENOMEM)?; 0u64 } }
         at = a.to
@@ -101,9 +102,9 @@ pub fn memory_look(from: u64, len: u64, to: u64) needs { Hw } fails { Errno } {
     let space = this_space()
     let word = this_thread() + T_WORD
     let at = from
-    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
     while at < end {
-        if !space_area_after(space, at, mut a) { fail ENOMEM }
+        let .Some(seen) = space_area_after(space, at) else { fail ENOMEM }
+        let AreaSeen { area: a, file } = move seen
         let told: Result<u64, Errno> = try {
             if a.from > at { fail ENOMEM }
             while at < smaller(a.to, end) {
@@ -116,7 +117,7 @@ pub fn memory_look(from: u64, len: u64, to: u64) needs { Hw } fails { Errno } {
             }
             0
         }
-        if a.file != 0 { file_drop(a.file) }
+        bernel.file.release(move file)
         let _ = unpack(told)?
     }
 }

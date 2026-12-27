@@ -209,8 +209,8 @@ fn process_new(from: u64, space: u64) -> u64 needs { Hw } fails { Errno } {
     unlock(from + R_LOCK, flags)
     Hw.copy(r + R_NAME, from + R_NAME, 16)
     Hw.copy(r + R_UID, from + R_UID, 32)
-    Hw.w64(r + R_PROGRAM, Hw.r64(from + R_PROGRAM))
-    if Hw.r64(r + R_PROGRAM) != 0 { file_keep(Hw.r64(r + R_PROGRAM)) }
+    // A new process object is zeroed, so its program slot is empty.
+    if bernel.file.keep_at(from + R_PROGRAM) is .Some(program) { bernel.file.put(r + R_PROGRAM, move program, 0) }
     Hw.w64(r + R_NO_NEW_RIGHTS, Hw.r64(from + R_NO_NEW_RIGHTS))
     Hw.copy(r + R_WORDS, from + R_WORDS, 40)
     Hw.copy(r + R_BARRIERS, from + R_BARRIERS, 24)
@@ -231,14 +231,13 @@ fn process_empty(r: u64) needs { Hw } {
     let flags = lock(r + R_LOCK)
     let table = Hw.r64(r + R_FILES)
     let place = Hw.r64(r + R_PLACE)
-    let program = Hw.r64(r + R_PROGRAM)
+    let program = bernel.file.take(r + R_PROGRAM)
     Hw.w64(r + R_FILES, 0)
     Hw.w64(r + R_PLACE, 0)
-    Hw.w64(r + R_PROGRAM, 0)
     unlock(r + R_LOCK, flags)
     fds_close(r, table)
     place_drop(place)
-    if program != 0 { file_drop(program) }
+    bernel.file.release(move program)
     if Hw.r64(r + R_ALARM) != 0 { timer_close(Hw.r64(r + R_ALARM)) }
     timers_end(r)
     if Hw.r64(r + R_GROUPS) != 0 { frame_free(Hw.r64(r + R_GROUPS) - DIRECT) }
@@ -426,7 +425,7 @@ pub fn process_clone(frame: u64, flags: u64, stack: u64, parent_tid: u64, child_
     }
     Hw.store_rel64(me + T_FORKS, 0)
     if joined is .Err(e) {
-        if fd != ALL_ONES { file_drop(fd_swap(fd, 0, false) ?? 0) }
+        if fd != ALL_ONES { fd_undo(fd) }
         if !is_thread {
             handle_drop(Hw.r64(r + R_HANDLE))
             process_empty(r)
@@ -921,12 +920,12 @@ pub fn process_clone_list(frame: u64, at: u64, size: u64) -> u64 needs { Hw } fa
 
 /// `execve`: run the open file `file` in this process, with the arguments gathered in `words`. On success the thread
 /// returns to the new program's start instead of the old one.
-fn process_become(file: u64, name: Bytes, words: u64, start: Start) needs { Hw } fails { Errno } {
+fn process_become(file: bernel.file.Ref, name: Bytes, words: u64, start: Start) needs { Hw } fails { Errno } {
     let t = this_thread()
     let r = this_process()
     if words_room(name, words) > words_most() { fail E2BIG }
     let space = space_new()?
-    let mapped = try elf_map(space, file)
+    let mapped = try elf_map(space, file.address())
     if mapped is .Err(e) {
         space_drop(space)
         fail e
@@ -947,17 +946,16 @@ fn process_become(file: u64, name: Bytes, words: u64, start: Start) needs { Hw }
     space_enter(space)
     if old != 0 { space_drop(old) }
     vfork_done(r)
-    let gained = rights_of_file(r, if start.owner != 0 { start.owner } else { file })
+    let gained = rights_of_file(r, match start.owner { .Some(o) => o.address(), .None => file.address() })
     // Who may run a program but not read it can't read it from its memory either.
-    let shown = may(file_node(file), MAY_READ) && (start.open == 0 || may(file_node(start.open), MAY_READ))
+    let shown = may(file_node(file.address()), MAY_READ) && match start.open { .Some(o) => may(file_node(o.address()), MAY_READ), .None => true }
     Hw.vw64(r + R_HIDDEN, if gained || !shown { 1 } else { 0 })
     fds_exec(r)
-    let given = NONE
-    if start.open != 0 {
-        file_keep(start.open)
-        given = fd_new(start.open, 0, false) ?? NONE
-        if given == NONE { process_exit(SIGKILL) }
+    let given = match start.open {
+        .Some(o) => fd_new(o.keep(), 0, false) ?? NONE,
+        .None => NONE,
     }
+    if given == NONE && start.open is .Some(_) { process_exit(SIGKILL) }
     let sp = match mapped {
         .Ok(p) => try { elf_stack(p, name, words, r + R_WORDS, gained, start.flags, given)? } catch { Errno { .. } => 0 },
         .Err(_) => 0,
@@ -970,12 +968,11 @@ fn process_become(file: u64, name: Bytes, words: u64, start: Start) needs { Hw }
     Hw.w64(t + T_SET_TID, 0)
     command_name(r, name)
     Hw.vw64(r + R_EXIT_SIGNAL, SIGCHLD)
-    file_keep(file)
     let own = lock(r + R_LOCK)
-    let last = Hw.r64(r + R_PROGRAM)
-    Hw.w64(r + R_PROGRAM, file)
+    let last = bernel.file.take(r + R_PROGRAM)
+    bernel.file.put(r + R_PROGRAM, file.keep(), 0)
     unlock(r + R_LOCK, own)
-    if last != 0 { file_drop(last) }
+    bernel.file.release(move last)
     let frame = thread_frame(t)
     Hw.zero(frame, FRAME_SIZE)
     if mapped is .Ok(p) { Hw.w64(frame + F_RIP, p.start) }
@@ -1053,9 +1050,14 @@ pub fn process_exec(path: u64, args: u64, env: u64) needs { Hw } fails { Errno }
 }
 
 /// What a program is started with besides its name and words: the file whose owner's rights it may get, a file it gets
-/// open or 0, and what the auxiliary value `AT_FLAGS` says.
-@derive(Copy)
-struct Start { owner: u64, open: u64, flags: u64 }
+/// open, and what the auxiliary value `AT_FLAGS` says.
+priv linear struct Start { priv owner: Option<bernel.file.Ref>, priv open: Option<bernel.file.Ref>, priv flags: u64 }
+
+priv fn start_release(move s: Start) needs { Hw } {
+    let Start { owner, open, flags: _ } = move s
+    bernel.file.release(move owner)
+    bernel.file.release(move open)
+}
 
 /// In place of a program's list of arguments: the kernel's command line has them.
 const FROM_LINE: u64 = 0xffff_ffff_ffff_ffff
@@ -1087,77 +1089,83 @@ fn exec_with(name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { 
     if page == 0 { fail ENOMEM }
     // The first bytes of the file are at the start.
     let w = DIRECT + page
-    let file: u64 = 0
-    let start = Start { owner: 0, open: 0, flags: 0 }
-    let r: Result<u64, Errno> = try {
-        file = path_open(name, O_RUNS, 0)?
-        let now = name
-        // Whether the first argument the program was given still counts.
-        let first = true
-        let done = false
-        let depth: u64 = 0
-        while !done {
-            file_runs(file)?
-            run_begin(file)?
-            Hw.zero(w, FIRST_BYTES)
-            let got = file_read(file, Buf { at: w, left: FIRST_BYTES, user: false }, 0)?
-            let rule = Through { path: Bytes { at: 0, len: 0 }, file: 0, flags: 0 }
-            let script = false
-            let extra = Bytes { at: 0, len: 0 }
-            let place: u64 = 0
-            if format_rules() || (got > 2 && Hw.r16(w) == 0x2123) {
-                let f = frame_try()
-                if f == 0 { fail ENOMEM }
-                place = DIRECT + f
-                Hw.w64(w + FRONT_FRAMES + depth * 8, f)
-                rule = format_find(w, now, place)
-                if rule.path.len == 0 && got > 2 && Hw.r16(w) == 0x2123 {
-                    script = true
-                    rule.path = script_line(got, w, place, mut extra)?
-                }
-            }
-            if rule.path.len == 0 { done = true } else {
-                if depth == THROUGH_MOST {
-                    if rule.file != 0 { file_drop(rule.file) }
-                    fail ELOOP
-                }
-                depth += 1
-                // Its first word goes, unless the rule wants it kept.
-                let keeps = !script && rule.flags & KEEPS_FIRST != 0
-                if keeps { start.flags = 1 } else { if Hw.r64(w + FRONT_COUNT) == 0 { first = false } else { front_drop(w) } }
-                front_add(w, now)
-                if extra.len != 0 { front_add(w, extra) }
-                front_add(w, rule.path)
-                if !script && rule.flags & GIVES_OPEN != 0 {
-                    if start.open != 0 { file_drop(start.open) }
-                    file_keep(file)
-                    start.open = file
-                }
-                if !script && rule.flags & TAKES_RIGHTS != 0 {
-                    if start.owner != 0 { file_drop(start.owner) }
-                    file_keep(file)
-                    start.owner = file
-                }
-                let next = if rule.file != 0 { rule.file } else { path_open(rule.path, O_RUNS, 0)? }
-                file_drop(file)
-                file = next
-                now = rule.path
-            }
-        }
-        // The last one that went in front is the first word.
-        let n = Hw.r64(w + FRONT_COUNT)
-        for i in 0..n { words_add(words, Bytes { at: Hw.r64(w + FRONT + (n - 1 - i) * 16), len: Hw.r64(w + FRONT + (n - 1 - i) * 16 + 8) })? }
-        if args == FROM_LINE && first { words_add(words, name)? }
-        words_rest(words, if !first && args != FROM_LINE && args != 0 && get_user64(args)? != 0 { args + 8 } else { args }, env)?
-        process_become(file, name, words, start)?
-        0
-    }
-    if file != 0 { file_drop(file) }
-    if start.open != 0 { file_drop(start.open) }
-    if start.owner != 0 { file_drop(start.owner) }
+    let r: Result<u64, Errno> = try { exec_open(w, name, words, args, env)?; 0u64 }
     for i in 0..THROUGH_MOST + 1 { if Hw.r64(w + FRONT_FRAMES + i * 8) != 0 { frame_free(Hw.r64(w + FRONT_FRAMES + i * 8)) } }
     frame_free(page)
     let _ = unpack(r)?
+}
+
+/// The one owner of the files an `execve` holds: whatever `exec_through` leaves in them is let go here.
+priv fn exec_open(w: u64, name: Bytes, words: u64, args: u64, env: u64) needs { Hw } fails { Errno } {
+    let file = path_open(name, O_RUNS, 0)?
+    let start = Start { owner: .None, open: .None, flags: 0 }
+    let r: Result<u64, Errno> = try { exec_through(w, name, words, args, env, mut file, mut start)?; 0u64 }
+    file.release()
+    start_release(move start)
+    let _ = unpack(r)?
+}
+
+/// Follow scripts and rules from `file` to the program that runs, then become it. `file` is the one being looked at.
+priv fn exec_through(w: u64, name: Bytes, words: u64, args: u64, env: u64, mut file: bernel.file.Ref, mut start: Start) needs { Hw } fails { Errno } {
+    let now = name
+    // Whether the first argument the program was given still counts.
+    let first = true
+    let depth: u64 = 0
+    while true {
+        file_runs(file.address())?
+        run_begin(file.address())?
+        Hw.zero(w, FIRST_BYTES)
+        let got = file_read(file.address(), Buf { at: w, left: FIRST_BYTES, user: false }, 0)?
+        let shebang = got > 2 && Hw.r16(w) == 0x2123
+        let script = false
+        let extra = Bytes { at: 0, len: 0 }
+        let rule = through_none(0)
+        if format_rules() || shebang {
+            let f = frame_try()
+            if f == 0 {
+                through_release(move rule)
+                fail ENOMEM
+            }
+            let place = DIRECT + f
+            Hw.w64(w + FRONT_FRAMES + depth * 8, f)
+            through_release(std.mem.replace(mut rule, format_find(w, now, place)))
+            if rule.path.len == 0 && shebang {
+                script = true
+                through_release(move rule)
+                rule = Through { path: script_line(got, w, place, mut extra)?, file: .None, flags: 0 }
+            }
+        }
+        if rule.path.len == 0 {
+            through_release(move rule)
+            break
+        }
+        if depth == THROUGH_MOST {
+            through_release(move rule)
+            fail ELOOP
+        }
+        depth += 1
+        let Through { path, file: held, flags } = move rule
+        // Its first word goes, unless the rule wants it kept.
+        let keeps = !script && flags & KEEPS_FIRST != 0
+        if keeps { start.flags = 1 } else { if Hw.r64(w + FRONT_COUNT) == 0 { first = false } else { front_drop(w) } }
+        front_add(w, now)
+        if extra.len != 0 { front_add(w, extra) }
+        front_add(w, path)
+        if !script && flags & GIVES_OPEN != 0 { bernel.file.release(std.mem.replace(mut start.open, .Some(file.keep()))) }
+        if !script && flags & TAKES_RIGHTS != 0 { bernel.file.release(std.mem.replace(mut start.owner, .Some(file.keep()))) }
+        let next = match move held {
+            .Some(g) => g,
+            .None => path_open(path, O_RUNS, 0)?,
+        }
+        std.mem.replace(mut file, move next).release()
+        now = path
+    }
+    // The last one that went in front is the first word.
+    let n = Hw.r64(w + FRONT_COUNT)
+    for i in 0..n { words_add(words, Bytes { at: Hw.r64(w + FRONT + (n - 1 - i) * 16), len: Hw.r64(w + FRONT + (n - 1 - i) * 16 + 8) })? }
+    if args == FROM_LINE && first { words_add(words, name)? }
+    words_rest(words, if !first && args != FROM_LINE && args != 0 && get_user64(args)? != 0 { args + 8 } else { args }, env)?
+    process_become(file, name, words, start)?
 }
 
 /// The list grows at its end, so the last is the first word. Taking the first word away takes that one.
@@ -1382,15 +1390,22 @@ fn program_empty(t: u64) needs { Hw } fails { Errno } {
     }
 }
 
+/// Standard input, output and error of the first program: one console file, three descriptors. Each takes its reference
+/// over also when it fails.
+fn console_open() needs { Hw } fails { Errno } {
+    let console = bernel.file.new(KIND_TERMINAL, 0, O_RDWR)?
+    let input = try fd_new(console.keep(), 0, false)
+    let output = try fd_new(console.keep(), 0, false)
+    let errors = try fd_new(move console, 0, false)
+    let _ = unpack(input)?
+    let _ = unpack(output)?
+    let _ = unpack(errors)?
+}
+
 /// What the thread of such a process does first.
 pub fn program_run() needs { Hw } {
     let ok = try {
-        let console = file_new(KIND_TERMINAL, 0, O_RDWR)?
-        let _ = fd_new(console, 0, false)?
-        for _ in 0..2 {
-            file_keep(console)
-            let _ = fd_new(console, 0, false)?
-        }
+        console_open()?
         let name = program_name()
         let words = words_new()?
         let r = try { exec_with(name, words, FROM_LINE, 0)?; 0u64 }

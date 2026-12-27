@@ -1,0 +1,11 @@
+namespace bernel.file
+
+/// A reference that counts nothing, for layers that stand in for the kernel. Test files are not part of the kernel, so
+/// it can't make one there.
+pub fn test_ref(address: u64) -> Ref { Ref { address } }
+
+/// Give up a reference from `test_ref` without touching memory, and say which it was.
+pub fn test_forget(move f: Ref) -> u64 {
+    let Ref { address } = move f
+    address
+}

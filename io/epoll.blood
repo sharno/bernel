@@ -58,7 +58,7 @@ fn watch_unlock() needs { Hw } { mutex_unlock(Hw.at_k_vars() + V_WATCH_MUTEX) }
 pub fn epoll_new(flags: u64) -> u64 needs { Hw } fails { Errno } {
     if flags & (O_CLOEXEC ^ NONE) != 0 { fail EINVAL }
     let e = object_new(K_EPOLL)?
-    let f = file_new(KIND_EPOLL, e, O_RDWR) catch { err => {
+    let f = bernel.file.new(KIND_EPOLL, e, O_RDWR) catch { err => {
         object_free(K_EPOLL, e)
         fail err
     } }
@@ -227,14 +227,12 @@ pub fn epoll_control(fd: u64, what: u64, target: u64, at: u64) -> u64 needs { Hw
         events = get_user32(at)?.to_u64()
         data = get_user64(at + 4)?
     }
-    let ef = fd_file(fd)?
+    let ef_ref = fd_file(fd)?
+    let ef = ef_ref.address()
     let r = try {
-        let f = fd_file(target)?
-        let r = try { control_with(ef, what, f, target, events, data)?; 0u64 }
-        file_drop(f)
-        unpack(r)?
+        bernel.file.with_fd(target) { f => try { control_with(ef, what, f, target, events, data)?; 0u64 } }?
     }
-    file_drop(ef)
+    ef_ref.release()
     unpack(r)?
 }
 
@@ -299,12 +297,13 @@ fn events_wanted(w: u64) -> u64 needs { Hw } { Hw.r64(w + WA_EVENTS) & 0x3fff }
 pub fn epoll_wait(fd: u64, to: u64, most: u64, time: u64) -> u64 needs { Hw } fails { Errno } {
     if most == 0 || most > 0x7fff_ffff / 12 { fail EINVAL }
     if !user_range(to, most * 12) { fail EFAULT }
-    let ef = fd_file(fd)?
+    let ef_ref = fd_file(fd)?
+    let ef = ef_ref.address()
     let r = try {
         if file_kind(ef) != KIND_EPOLL { fail EINVAL }
         epoll_wait_on(file_data(ef), to, most, time)?
     }
-    file_drop(ef)
+    ef_ref.release()
     // A handler always ends it, whatever the handler's flags.
     if r is .Err(e) && e.code == RESTART.code { fail EINTR }
     unpack(r)?

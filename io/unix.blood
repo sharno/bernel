@@ -1086,12 +1086,16 @@ pub fn rights_new(at: u64, n: u64) -> u64 needs { Hw } fails { Errno } {
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     let list = DIRECT + page
+    // The frame is zeroed, so every slot is empty.
     for i in 0..n {
-        let f = try { fd_file(le32(at + i * 4))? } catch { e => {
-            rights_drop(list)
-            fail e
-        } }
-        Hw.w64(list + 8 + i * 8, f)
+        let f = match try fd_file(le32(at + i * 4)) {
+            .Ok(f) => f
+            .Err(e) => {
+                rights_drop(list)
+                fail e
+            }
+        }
+        bernel.file.put(list + 8 + i * 8, move f, 0)
         Hw.w64(list, i + 1)
     }
     list
@@ -1101,22 +1105,21 @@ pub fn rights_count(list: u64) -> u64 needs { Hw } { Hw.r64(list) }
 
 /// A descriptor of the running process for file `i`.
 pub fn rights_take(list: u64, i: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
-    let f = Hw.r64(list + 8 + i * 8)
-    file_keep(f)
-    fd_new(f, 0, cloexec)?
+    // The list keeps its own reference until rights_drop.
+    fd_new(bernel.file.share(bernel.file.peek(list + 8 + i * 8)), 0, cloexec)?
 }
 
 fn rights_copy(list: u64) -> u64 needs { Hw } {
     let page = frame_try()
     if page == 0 { return 0 }
     let n = Hw.r64(list)
-    Hw.copy(DIRECT + page, list, 8 + n * 8)
-    for i in 0..n { file_keep(Hw.r64(list + 8 + i * 8)) }
+    Hw.w64(DIRECT + page, n)
+    for i in 0..n { bernel.file.put(DIRECT + page + 8 + i * 8, bernel.file.share(bernel.file.peek(list + 8 + i * 8)), 0) }
     DIRECT + page
 }
 
 pub fn rights_drop(list: u64) needs { Hw } {
-    for i in 0..Hw.r64(list) { file_drop(Hw.r64(list + 8 + i * 8)) }
+    for i in 0..Hw.r64(list) { bernel.file.release(bernel.file.take(list + 8 + i * 8)) }
     frame_free(list - DIRECT)
 }
 
@@ -1250,7 +1253,7 @@ fn flying_search() -> u64 needs { Hw } {
     let s = global(V_FLYING_FIRST)
     while s != 0 {
         let n = Hw.r64(s + U_FLYING)
-        Hw.w64(s + U_LEFT, if Hw.vr64(Hw.r64(s + U_FILE) + O_COUNT) == n { n } else { NOT_LOST })
+        Hw.w64(s + U_LEFT, if bernel.file.references(Hw.r64(s + U_FILE)) == n { n } else { NOT_LOST })
         s = Hw.r64(s + U_FLYING_NEXT)
     }
     // Take away what candidates hold of each other. What is left over is held from outside.

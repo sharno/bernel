@@ -28,7 +28,7 @@ fn word_out(mut b: Buf, v: u64) needs { Hw } fails { Errno } {
 
 /// Give a new file a descriptor. `free` gets rid of what is behind it when there is no room for the file itself.
 fn file_give(kind: u64, object_kind: u64, data: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = file_new(kind, data, O_RDWR | (flags & O_NONBLOCK)) catch { e => {
+    let f = bernel.file.new(kind, data, O_RDWR | (flags & O_NONBLOCK)) catch { e => {
         object_free(object_kind, data)
         fail e
     } }
@@ -270,10 +270,10 @@ pub fn timer_new(clock: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
     file_give(KIND_TIMER, K_TIMER, t, flags)?
 }
 
-fn timer_file(fd: u64) -> u64 needs { Hw } fails { Errno } {
+fn timer_file(fd: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
-    if file_kind(f) != KIND_TIMER {
-        file_drop(f)
+    if file_kind(f.address()) != KIND_TIMER {
+        f.release()
         fail EINVAL
     }
     f
@@ -284,7 +284,8 @@ pub fn timer_change(fd: u64, flags: u64, new: u64, old: u64) needs { Hw } fails 
     let every: u64 = 0
     let when: u64 = 0
     times_in(new, mut every, mut when)?
-    let f = timer_file(fd)?
+    let f_ref = timer_file(fd)?
+    let f = f_ref.address()
     let t = file_data(f)
     let clock = Hw.r64(t + TI_CLOCK)
     let wall = flags & 1 != 0 && (clock == 0 || clock == 8)
@@ -298,18 +299,19 @@ pub fn timer_change(fd: u64, flags: u64, new: u64, old: u64) needs { Hw } fails 
     Hw.w64(t + TI_SET, 0)
     timer_set(t, at, every)
     timers_unlock()
-    file_drop(f)
+    f_ref.release()
     if old != 0 { times_out(old, was_every, was_left)? }
 }
 
 pub fn timer_ask(fd: u64, to: u64) needs { Hw } fails { Errno } {
-    let f = timer_file(fd)?
+    let f_ref = timer_file(fd)?
+    let f = f_ref.address()
     let t = file_data(f)
     timers_lock()
     let every = Hw.r64(t + TI_EVERY)
     let left = timer_left(t)
     timers_unlock()
-    file_drop(f)
+    f_ref.release()
     times_out(to, every, left)?
 }
 
@@ -538,10 +540,11 @@ pub fn signals_new(fd: u64, at: u64, size: u64, flags: u64) -> u64 needs { Hw } 
     // KILL and STOP can't be read, and asking for them is no mistake.
     let mask = get_user64(at)? & (0x4_0100 ^ NONE)
     if fd & 0xffff_ffff != 0xffff_ffff {
-        let f = fd_file(fd)?
+        let f_ref = fd_file(fd)?
+        let f = f_ref.address()
         let ok = file_kind(f) == KIND_SIGNALS
         if ok { Hw.vw64(file_data(f) + SG_MASK, mask) }
-        file_drop(f)
+        f_ref.release()
         if !ok { fail EINVAL }
         return fd
     }

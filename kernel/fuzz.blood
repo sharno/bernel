@@ -49,9 +49,6 @@ pub fn fuzz_work(seconds: u64) needs { Hw } {
 /// Break up to three places in the headers of a copy of the program, load it, use it, and repair it. Returns how often
 /// a broken file still loaded.
 pub fn fuzz_programs(own: u64, seconds: u64) -> u64 needs { Hw } fails { Errno } {
-    let seed = own + 24
-    let headers = own + 1024
-    let f = path_open(program_name(), 0, 0)?
     // A name nobody else uses, from the thread's page.
     let name = own + 512
     Hw.w64(name, 0x7a7a_7566_2f2f)
@@ -59,7 +56,24 @@ pub fn fuzz_programs(own: u64, seconds: u64) -> u64 needs { Hw } fails { Errno }
     Hw.w8(name + 7, ((own >> 16) & 15).to_u8() + 97)
     Hw.w8(name + 8, ((own >> 20) & 15).to_u8() + 97)
     Hw.w8(name + 9, ((own >> 24) & 15).to_u8() + 97)
-    let copy = path_open(Bytes { at: name, len: 10 }, O_RDWR | O_CREAT, 0x1ed)?
+    let f = path_open(program_name(), 0, 0)?
+    let copy = match try path_open(Bytes { at: name, len: 10 }, O_RDWR | O_CREAT, 0x1ed) {
+        .Ok(c) => c
+        .Err(e) => {
+            f.release()
+            fail e
+        }
+    }
+    let r = try fuzz_copy(own, seconds, f.address(), copy.address())
+    copy.release()
+    f.release()
+    unpack(r)?
+}
+
+/// Copy `f` to `copy`, then break and load the copy until `seconds` are over.
+priv fn fuzz_copy(own: u64, seconds: u64, f: u64, copy: u64) -> u64 needs { Hw } fails { Errno } {
+    let seed = own + 24
+    let headers = own + 1024
     let at: u64 = 0
     while true {
         let n = file_read(f, Buf { at: headers, left: 2048, user: false }, at)?
@@ -88,8 +102,6 @@ pub fn fuzz_programs(own: u64, seconds: u64) -> u64 needs { Hw } fails { Errno }
         let _ = file_write(copy, Buf { at: headers, left: size, user: false }, 0)?
         give_way()
     }
-    file_drop(copy)
-    file_drop(f)
     loaded
 }
 

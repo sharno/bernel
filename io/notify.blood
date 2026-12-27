@@ -261,7 +261,7 @@ pub fn call_inotify(flags: u64) -> u64 needs { Hw } fails { Errno } {
     if flags & ((O_CLOEXEC | O_NONBLOCK) ^ NONE) != 0 { fail EINVAL }
     let i = object_new(K_NOTIFY)?
     Hw.w64(i + NF_NEXT, 1)
-    let f = file_new(KIND_NOTIFY, i, flags & O_NONBLOCK) catch { e => {
+    let f = bernel.file.new(KIND_NOTIFY, i, flags & O_NONBLOCK) catch { e => {
         object_free(K_NOTIFY, i)
         fail e
     } }
@@ -342,8 +342,7 @@ pub fn notify_walk(wants: u64) -> u64 fails { Errno } {
 /// Watch `n`, or change what an old watch wants. Returns its number.
 pub fn watch_add(fd: u64, n: u64, wants: u64) -> u64 needs { Hw } fails { Errno } {
     if !may(n, MAY_READ) { fail EACCES }
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd) { f => try {
         let i = notify_of(f)?
         let keep = wants & (IN_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK)
         let new = object_new(K_NOTIFY)?
@@ -377,14 +376,11 @@ pub fn watch_add(fd: u64, n: u64, wants: u64) -> u64 needs { Hw } fails { Errno 
         if old { object_free(K_NOTIFY, new) }
         if old && wants & IN_MASK_CREATE != 0 { fail EEXIST }
         number
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 pub fn call_watch_remove(fd: u64, number: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
-    let r: Result<u64, Errno> = try {
+    bernel.file.with_fd(fd) { f => try {
         let i = notify_of(f)?
         let flags = lock(global(V_NOTIFY) + NW_LOCK)
         let w = Hw.r64(global(V_NOTIFY) + NW_ALL)
@@ -397,7 +393,5 @@ pub fn call_watch_remove(fd: u64, number: u64) -> u64 needs { Hw } fails { Errno
         if w == 0 { fail EINVAL }
         watches_free(w)
         0
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }

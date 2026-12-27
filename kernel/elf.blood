@@ -37,12 +37,13 @@ fn elf_map_with(space: u64, f: u64, room: u64) -> Program needs { Hw } fails { E
     if main.interpreter_len < 2 || main.interpreter_len > PAGE { fail ENOEXEC }
     read_whole(f, room, main.interpreter_len, main.interpreter)?
     if Hw.r8(room + main.interpreter_len - 1) != 0 { fail ENOEXEC }
-    let g = path_open(Bytes { at: room, len: main.interpreter_len - 1 }, O_RUNS, 0)?
+    let g_ref = path_open(Bytes { at: room, len: main.interpreter_len - 1 }, O_RUNS, 0)?
+    let g = g_ref.address()
     let r = try {
         file_runs(g)?
         elf_load(space, g, room, true)?
     }
-    file_drop(g)
+    g_ref.release()
     match r {
         .Ok(i) => Program { start: i.entry, base: i.from, ..p },
         .Err(e) => fail e,

@@ -457,10 +457,9 @@ pub fn proc_lookup(dir: u64, t: Bytes) -> u64 needs { Hw } fails { Errno } {
             if !found || id != v { 0 } else { proc_node(fs, E_PROCESS, DIR, id, number, 0)? }
         }
         E_FDS | E_FD_INFOS => {
-            let f = file_of(pid, serial, v)
-            if f == 0 { return 0 }
-            let flags = file_flags(f)
-            file_drop(f)
+            let .Some(f) = file_of(pid, serial, v) else { return 0 }
+            let flags = file_flags(f.address())
+            f.release()
             if what == E_FD_INFOS { return proc_node(fs, E_FD_INFO, FILE, pid, serial, v)? }
             // The rights say how the file is open.
             let rights: u64 = 0x40 | (match flags & 3 { 0 => 0x100, 1 => 0x80, _ => 0x180 })
@@ -485,11 +484,11 @@ fn thread_process(id: u64) -> u64 needs { Hw } {
     if t == 0 { 0 } else { Hw.r64(t + T_PROCESS) }
 }
 
-/// Descriptor `fd` of a process, held, or 0.
-fn file_of(pid: u64, serial: u64, fd: u64) -> u64 needs { Hw } {
+/// Descriptor `fd` of a process, held.
+fn file_of(pid: u64, serial: u64, fd: u64) -> Option<bernel.file.Ref> needs { Hw } {
     let flags = family_lock()
     let r = process_known(pid, serial)
-    let f: u64 = if r == 0 { 0 } else { fd_file_of(r, fd) }
+    let f = if r == 0 { Option<bernel.file.Ref>.None } else { fd_file_of(r, fd) }
     family_unlock(flags)
     f
 }
@@ -560,74 +559,85 @@ fn number_after(what: u64, pid: u64, serial: u64, from: u64) -> u64 needs { Hw }
 /// Whether the running program may look into process `r`: it is root's, or its own.
 fn may_look(r: u64) -> bool needs { Hw } { r == this_process() || my_uid() == 0 || (my_uid() == Hw.r64(r + R_EUID) && Hw.vr64(r + R_HIDDEN) == 0) }
 
-/// What a link leads to: a file held in `f`, a place held in `place`, or neither, and then [[proc_link]] has its text.
-@derive(Copy)
-struct Target { f: u64, place: Place, is_place: bool }
+/// What a link leads to. Each variant holds what it names.
+linear enum LinkTarget {
+    /// A directory, or an open file that has a path.
+    Place { place: Place }
+    /// An open file without a path.
+    File { file: bernel.file.Ref }
+    /// Neither: [[proc_link]] has its text.
+    Text
+}
 
-fn target_of(n: u64) -> Target needs { Hw } fails { Errno } {
-    let none = Place { mount: 0, name: 0 }
+fn target_of(n: u64) -> LinkTarget needs { Hw } fails { Errno } {
     let what = proc_what(n)
     let pid = Hw.r64(n + N_PID)
     let serial = Hw.r64(n + N_SERIAL)
-    if what != E_FD && what != E_EXE && what != E_CWD && what != E_PROCESS_ROOT { return Target { f: 0, place: none, is_place: false } }
-    let f: u64 = 0
-    let where: u64 = 0
-    let allowed = false
+    if what != E_FD && what != E_EXE && what != E_CWD && what != E_PROCESS_ROOT { return .Text }
     let flags = family_lock()
     let r = process_known(pid, serial)
-    if r != 0 {
-        allowed = may_look(r)
-        let own = lock(r + R_LOCK)
-        if allowed && what == E_EXE {
-            f = Hw.r64(r + R_PROGRAM)
-            if f != 0 { file_keep(f) }
-        }
-        if allowed && (what == E_CWD || what == E_PROCESS_ROOT) {
-            where = Hw.r64(r + R_PLACE)
-            if where != 0 { place_keep(where) }
-        }
-        unlock(r + R_LOCK, own)
-    }
+    let allowed = r != 0 && may_look(r)
+    let own: u64 = if r == 0 { 0 } else { lock(r + R_LOCK) }
+    let program = if allowed && what == E_EXE { bernel.file.keep_at(r + R_PROGRAM) } else { Option<bernel.file.Ref>.None }
+    let where: u64 = if allowed && (what == E_CWD || what == E_PROCESS_ROOT) { Hw.r64(r + R_PLACE) } else { 0 }
+    if where != 0 { place_keep(where) }
+    if r != 0 { unlock(r + R_LOCK, own) }
     family_unlock(flags)
-    if r == 0 { fail ENOENT }
-    if !allowed { fail EACCES }
+    if r == 0 || !allowed {
+        // Nothing was taken without the right to look.
+        bernel.file.release(move program)
+        fail if r == 0 { ENOENT } else { EACCES }
+    }
     if where != 0 {
+        bernel.file.release(move program)
         let p = place_of_other(where, what == E_PROCESS_ROOT)
         place_drop(where)
-        return Target { f: 0, place: p, is_place: true }
+        return .Place { place: p }
     }
-    if what == E_FD { f = file_of(pid, serial, proc_extra(n)) }
-    if f == 0 { fail ENOENT }
-    let o = open_of(f)
-    if o == 0 { return Target { f, place: none, is_place: false } }
+    let file = if what == E_FD {
+        bernel.file.release(move program)
+        file_of(pid, serial, proc_extra(n))
+    } else { program }
+    let .Some(f) = move file else { fail ENOENT }
+    let o = open_of(f.address())
+    if o == 0 { return .File { file: f } }
     let p = Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) }
     place_hold(p)
-    file_drop(f)
-    Target { f: 0, place: p, is_place: true }
+    f.release()
+    .Place { place: p }
 }
 
-/// The file that link `n` of a descriptor leads to, held, if it has no path; or 0.
-pub fn proc_bare(n: u64) -> u64 needs { Hw } fails { Errno } {
-    if Hw.r64(Hw.r64(n + N_FS) + FS_KIND) != FS_PROC || proc_what(n) != E_FD { return 0 }
-    let t = target_of(n)?
-    if t.is_place {
-        place_let_go(t.place)
-        return 0
+/// The file that link `n` of a descriptor leads to, held, if it has no path.
+pub fn proc_bare(n: u64) -> Option<bernel.file.Ref> needs { Hw } fails { Errno } {
+    if Hw.r64(Hw.r64(n + N_FS) + FS_KIND) != FS_PROC || proc_what(n) != E_FD { return .None }
+    match move target_of(n)? {
+        .Place { place } => {
+            place_let_go(place)
+            .None
+        }
+        .File { file } => .Some(file)
+        .Text => .None
     }
-    t.f
 }
 
 /// Follow a link of this file system: true, with a place held in `to`, when it leads straight to an open file or a
 /// directory. False when its text says where to go. A file without a place can't be walked to: [[proc_reopen]].
 pub fn proc_jump(n: u64, mut to: Place, mut ends: bool) -> bool needs { Hw } fails { Errno } {
-    let t = target_of(n)?
-    if t.is_place {
-        to = t.place
-        return true
+    match move target_of(n)? {
+        .Place { place } => {
+            to = place
+            true
+        }
+        .File { file } => {
+            ends = true
+            file.release()
+            false
+        }
+        .Text => {
+            ends = false
+            false
+        }
     }
-    ends = t.f != 0
-    if t.f != 0 { file_drop(t.f) }
-    false
 }
 
 /// The text of a link, in the frame at `page`.
@@ -644,15 +654,20 @@ pub fn proc_link(n: u64, page: u64) -> Bytes needs { Hw } fails { Errno } {
         E_NET_LINK => return text_add(Bytes { at: page, len: 0 }, "self/net"),
         _ => {}
     }
-    let t = target_of(n)?
-    if t.is_place {
-        let r = try place_named(t.place, page)
-        place_let_go(t.place)
-        return match r { .Ok(b) => b, .Err(e) => fail e }
+    match move target_of(n)? {
+        .Place { place } => {
+            let r = try place_named(place, page)
+            place_let_go(place)
+            match r { .Ok(b) => b, .Err(e) => fail e }
+        }
+        .File { file } => {
+            let b = file_text(file.address(), page)
+            file.release()
+            b
+        }
+        // Only links handled above have a text of their own.
+        .Text => fail ENOENT
     }
-    let b = file_text(t.f, page)
-    file_drop(t.f)
-    b
 }
 
 fn my_id_or(other: u64) -> u64 needs { Hw } { if this_process() == 0 { other } else { Hw.r64(this_process() + R_ID) } }
@@ -705,19 +720,23 @@ fn file_text(f: u64, page: u64) -> Bytes needs { Hw } {
 }
 
 /// Open what a link to a file without a path stands for. A pipe gets one more reader or writer.
-pub fn proc_reopen(n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
-    let t = target_of(n)?
-    if t.is_place {
-        place_let_go(t.place)
-        fail ELOOP
+pub fn proc_reopen(n: u64, flags: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
+    match move target_of(n)? {
+        .Place { place } => {
+            place_let_go(place)
+            fail ELOOP
+        }
+        .Text => fail ELOOP
+        .File { file } => {
+            let f = file.address()
+            let r = try {
+                if file_kind(f) != KIND_PIPE { fail ENXIO }
+                pipe_again(file_data(f), flags)?
+            }
+            file.release()
+            bernel.file.unpack(move r)?
+        }
     }
-    if t.f == 0 { fail ELOOP }
-    let r = try {
-        if file_kind(t.f) != KIND_PIPE { fail ENXIO }
-        pipe_again(file_data(t.f), flags)?
-    }
-    file_drop(t.f)
-    unpack(r)?
 }
 
 // ---- texts: a mutex, a frame of frames, how long, and whether it was made. The last word of that frame is the next one
@@ -736,7 +755,7 @@ const TX_MOST: u64 = 1 << 26
 pub const TEXT_SIZE: u64 = 96
 
 /// Open a file here. Takes over the references of `at` when it succeeds.
-pub fn proc_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn proc_open(at: Place, n: u64, flags: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     if (proc_what(n) == E_P_ENVIRON || proc_what(n) == E_P_MAPS) && Hw.r64(n + N_PID) != 0 {
         let family = family_lock()
         let r = process_known(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL))
@@ -749,7 +768,7 @@ pub fn proc_open(at: Place, n: u64, flags: u64) -> u64 needs { Hw } fails { Errn
         object_free(K_TEXT, x)
         fail e
     } }
-    Hw.w64(file_data(f) + OP_TEXT, x)
+    Hw.w64(file_data(f.address()) + OP_TEXT, x)
     cg_seen(x, n)
     f
 }
@@ -1563,10 +1582,11 @@ fn maps_text(x: u64, space: u64) needs { Hw } fails { Errno } {
     let page = frame_try()
     if page == 0 { fail ENOMEM }
     let at: u64 = 0
-    let a = Area { from: 0, to: 0, prot: 0, shared: 0, file: 0, offset: 0, len: 0 }
     let heap = space_brk_from(space)
     let heap_end = space_brk_to(space)
-    while space_area_after(space, at, mut a) {
+    while true {
+        let .Some(seen) = space_area_after(space, at) else { break }
+        let AreaSeen { area: a, file } = move seen
         let start = Hw.r64(x + TX_LEN)
         say_hex(x, a.from, 8)
         out(x, '-')
@@ -1596,9 +1616,9 @@ fn maps_text(x: u64, space: u64) needs { Hw } fails { Errno } {
                 let t = try place_named(Place { mount: Hw.r64(o + OP_MOUNT), name: Hw.r64(o + OP_NAME) }, DIRECT + page)
                 if t is .Ok(b) { say_bytes(x, b) }
             }
-            file_drop(a.file)
         } else { if is_heap { say(x, "[heap]") } else { if is_stack { say(x, "[stack]") } else { if a.shared == 2 { say(x, "[vdso]") } } } }
         out(x, 10)
+        bernel.file.release(move file)
         at = a.to
         give_way()
         if Hw.r64(x + TX_FULL) != 0 { break }
@@ -1607,8 +1627,8 @@ fn maps_text(x: u64, space: u64) needs { Hw } fails { Errno } {
 }
 
 fn fd_info(x: u64, n: u64) needs { Hw } fails { Errno } {
-    let f = file_of(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL), proc_extra(n))
-    if f == 0 { fail ENOENT }
+    let .Some(f_ref) = file_of(Hw.r64(n + N_PID), Hw.r64(n + N_SERIAL), proc_extra(n)) else { fail ENOENT }
+    let f = f_ref.address()
     say(x, "pos:\t")
     say_line(x, Hw.vr64(f + O_POSITION))
     say(x, "flags:\t0")
@@ -1622,7 +1642,7 @@ fn fd_info(x: u64, n: u64) needs { Hw } fails { Errno } {
     let node = file_node(f)
     say(x, "ino:\t")
     say_line(x, if node == 0 { file_data(f) & 0xffff_ffff } else { Hw.r64(node + N_NUMBER) })
-    file_drop(f)
+    f_ref.release()
 }
 
 // ---- mounts

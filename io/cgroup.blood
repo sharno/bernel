@@ -255,13 +255,14 @@ pub fn cg_unlink(dir: u64, n: u64) needs { Hw } fails { Errno } {
 
 /// The group whose folder is open as `fd`, with a reference, for `clone3`.
 pub fn group_of(fd: u64) -> u64 needs { Hw } fails { Errno } {
-    let f = fd_file(fd)?
+    let f_ref = fd_file(fd)?
+    let f = f_ref.address()
     let n = file_node(f)
     let g: u64 = if n != 0 && kind_of(n) == FS_PROC && proc_what(n) == E_G_FOLDER { Hw.r64(n + N_CGROUP) } else { 0 }
     let gone = g != 0 && Hw.vr64(g + G_DYING) != 0
     let may = g != 0 && cg_may_move(this_process(), g)
     if g != 0 { group_keep(g) }
-    file_drop(f)
+    f_ref.release()
     if g == 0 { fail EBADF }
     if gone || !may {
         group_drop(g)

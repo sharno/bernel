@@ -233,10 +233,10 @@ fn made_read(mut b: Buf, random: bool) -> u64 needs { Hw } fails { Errno } {
 // ---- files of the archive
 
 /// Open a file of the archive. Until there are file systems, this is what `open` does.
-pub fn archive_open(name: Bytes, flags: u64) -> u64 needs { Hw } fails { Errno } {
+pub fn archive_open(name: Bytes, flags: u64) -> bernel.file.Ref needs { Hw } fails { Errno } {
     let header = archive_header(name)?
     if flags & 3 != 0 { fail EROFS }
-    file_new(KIND_ARCHIVE, header, flags)?
+    bernel.file.new(KIND_ARCHIVE, header, flags)?
 }
 
 fn archive_read(f: u64, mut b: Buf, at: u64) -> u64 needs { Hw } fails { Errno } {

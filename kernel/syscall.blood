@@ -60,10 +60,7 @@ fn serve(frame: u64, nr: u64) -> u64 needs { Hw } fails { Errno } {
         0 => bernel.scalar.transfer(a, .Read, b, c, .Current)?,
         1 => bernel.scalar.transfer(a, .Write, b, c, .Current)?,
         3 => {
-            let f = fd_swap(low(a), 0, false)?
-            if f == 0 { fail EBADF }
-            locks_closed(this_process(), f)
-            file_drop(f)
+            if !close_fd(low(a)) { fail EBADF }
             0
         }
         7 => {
@@ -698,29 +695,26 @@ fn fcntl(fd: u64, what: u64, value: u64) -> u64 needs { Hw } fails { Errno } {
             let _ = fd_cloexec(fd, true, value & 1 == 1)?
             0
         }
-        3 => {
-            let f = fd_file(fd)?
-            let flags = file_flags(f)
-            file_drop(f)
-            flags & (O_CLOEXEC ^ 0xffff_ffff_ffff_ffff)
-        }
+        3 => bernel.file.with_fd(fd) { f => .Ok(file_flags(f) & (O_CLOEXEC ^ 0xffff_ffff_ffff_ffff)) }?,
         4 => {
-            let f = fd_file(fd)?
             let can = O_APPEND | O_NONBLOCK
-            Hw.vw64(f + O_FLAGS, (file_flags(f) & (can ^ 0xffff_ffff_ffff_ffff)) | (value & can))
-            file_drop(f)
+            bernel.file.with_fd(fd) { f => {
+                Hw.vw64(f + O_FLAGS, (file_flags(f) & (can ^ 0xffff_ffff_ffff_ffff)) | (value & can))
+                .Ok(0u64)
+            } }?
             0
         }
         5 | 6 | 7 | 36 | 37 | 38 => lock_control(fd, what, value)?,
         1031 | 1032 => {
-            let f = fd_file(fd)?
+            let f_ref = fd_file(fd)?
+            let f = f_ref.address()
             let p = match file_kind(f) {
                 KIND_PIPE => file_data(f),
                 KIND_FIFO => fifo_pipe(f),
                 _ => 0,
             }
             let r = try { if p == 0 { fail EBADF }; if what == 1032 { pipe_limit(p) } else { pipe_resize(p, value & 0xffff_ffff)? } }
-            file_drop(f)
+            f_ref.release()
             unpack(r)?
         }
         _ => fail EINVAL,
@@ -757,19 +751,12 @@ fn dup(fd: u64, from: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
 fn dup_to(fd: u64, to: u64, cloexec: bool) -> u64 needs { Hw } fails { Errno } {
     let f = fd_file(fd)?
     if fd == to {
-        file_drop(f)
+        f.release()
         return to
     }
-    let was = try fd_swap(to, f, cloexec)
-    match was {
-        .Ok(old) => if old != 0 {
-            locks_closed(this_process(), old)
-            file_drop(old)
-        }
-        .Err(e) => {
-            file_drop(f)
-            fail e
-        }
+    if fd_place(to, move f, cloexec)? is .Some(old) {
+        locks_closed(this_process(), old.address())
+        old.release()
     }
     to
 }
@@ -784,8 +771,8 @@ fn pipe(to: u64, flags: u64) -> u64 needs { Hw } fails { Errno } {
         let told = try { put_user64(to, x | (y << 32))?; true } catch { Errno { .. } => false }
         if told { return 0 }
     }
-    if a is .Ok(x) { file_drop(fd_swap(x, 0, false)?) }
-    if b is .Ok(y) { file_drop(fd_swap(y, 0, false)?) }
+    if a is .Ok(x) { fd_undo(x) }
+    if b is .Ok(y) { fd_undo(y) }
     if a is .Ok(_) && b is .Ok(_) { fail EFAULT }
     fail EMFILE
 }
@@ -831,16 +818,13 @@ fn mmap(at: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 n
     let a = Area { from: at, to: len, prot: prot & 7, shared, file: 0, offset: 0, len: 0 }
     if flags & MAP_ANONYMOUS != 0 { return space_mmap(this_space(), a, fixed, keep, flags & MAP_LOCKED != 0)? }
     if offset >= 1 << 62 { fail EOVERFLOW }
-    let f = fd_file(fd & 0xffff_ffff)?
-    let r = try {
+    bernel.file.with_fd(fd & 0xffff_ffff) { f => try {
         let mode = file_flags(f) & 3
         if mode == O_WRONLY || (shared == 1 && prot & PROT_WRITE != 0 && mode != O_RDWR) { fail EACCES }
         let n = file_node(f)
         if n == 0 || file_kind(f) != KIND_FILE || (node_kind(n) != S_IFREG && node_kind(n) != S_IFBLK) { fail ENODEV }
         space_mmap(this_space(), Area { file: f, offset, ..a }, fixed, keep, flags & MAP_LOCKED != 0)?
-    }
-    file_drop(f)
-    unpack(r)?
+    } }?
 }
 
 fn mremap(at: u64, old: u64, new: u64, flags: u64, to: u64) -> u64 needs { Hw } fails { Errno } {
@@ -942,11 +926,8 @@ fn close_range(first: u64, last: u64, how: u64) -> u64 needs { Hw } fails { Errn
     if first > last || how & (6 ^ NONE) != 0 { fail EINVAL }
     for fd in first..smaller(smaller(last, FILES_MAX) + 1, fds_end(this_process())) {
         if how & 4 != 0 { let _ = try { fd_cloexec(fd, true, true)? } catch { Errno { .. } => false } } else {
-            let f = try { fd_swap(fd, 0, false)? } catch { Errno { .. } => 0 }
-            if f != 0 {
-                locks_closed(this_process(), f)
-                file_drop(f)
-            }
+            // A descriptor that isn't open is no error here.
+            let _ = close_fd(fd)
         }
     }
     0

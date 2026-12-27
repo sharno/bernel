@@ -42,18 +42,17 @@ fn poll_look(list: u64, count: u64, mut first: u64) -> u64 needs { Hw } fails { 
         let want = get_user32(at + 4)?.to_u64() & 0xffff
         let now: u64 = 0
         if fd < 0x8000_0000 {
-            let f = try fd_file(fd)
-            match f {
+            match move try fd_file(fd) {
                 .Err(_) => now = NVAL,
                 .Ok(file) => {
                     // Only once something isn't ready is it worth joining, but it must be joined before the look.
-                    let joined = try poll_join(file, want, mut first)
+                    let joined = try poll_join(file.address(), want, mut first)
                     if joined is .Err(e) {
-                        file_drop(file)
+                        file.release()
                         fail e
                     }
-                    now = kind_poll(file) & (want | ERR | HUP)
-                    file_drop(file)
+                    now = kind_poll(file.address()) & (want | ERR | HUP)
+                    file.release()
                 }
             }
         }
@@ -69,9 +68,9 @@ fn poll_join(f: u64, want: u64, mut first: u64) -> u64 needs { Hw } fails { Errn
     for side in 0..2 {
         let write = side == 1
         if (write && want & OUT == 0) || (!write && want & OUT != 0 && want & IN == 0) { continue }
+        // A new object is zeroed, so its file slot is empty.
         let y = object_new(K_POLL)?
-        file_keep(f)
-        Hw.w64(y + Y_FILE, f)
+        bernel.file.put(y + Y_FILE, bernel.file.share(f), 0)
         Hw.w64(y + Y_NEXT, first)
         wait_add(kind_queue(f, write), y, if write { OUT } else { IN | RDHUP }, this_thread())
         first = y
@@ -84,7 +83,7 @@ fn poll_leave(mut first: u64) needs { Hw } {
         let y = first
         first = Hw.r64(y + Y_NEXT)
         let _ = wait_remove(y)
-        file_drop(Hw.r64(y + Y_FILE))
+        bernel.file.release(bernel.file.take(y + Y_FILE))
         object_free(K_POLL, y)
     }
 }
@@ -163,15 +162,16 @@ fn select_look(s: u64, n: u64, each: u64, mut first: u64) -> u64 needs { Hw } fa
         let writes = Hw.r64(s + each + word) & bit != 0
         if !reads && !writes && Hw.r64(s + each * 2 + word) & bit == 0 { continue }
         // One that isn't open is an error here, not an answer.
-        let f = fd_file(fd)?
+        let f_ref = fd_file(fd)?
+        let f = f_ref.address()
         let want = (if reads { IN } else { 0 }) | (if writes { OUT } else { 0 })
         let joined = try poll_join(f, want, mut first)
         if joined is .Err(e) {
-            file_drop(f)
+            f_ref.release()
             fail e
         }
         let now = kind_poll(f)
-        file_drop(f)
+        f_ref.release()
         // The end of a file can be read, and an error is found by trying either.
         if reads && now & (IN | HUP | ERR) != 0 {
             Hw.w64(answers + word, Hw.r64(answers + word) | bit)
