@@ -63,6 +63,12 @@ The protocol needs only the `DescriptorIo` service. The live layer uses `Hw`. Th
 
 Run [`test/contracts.sh`](test/contracts.sh) to check the compiler boundaries. It checks a clean copy first, then adds one invalid caller at a time. Each must produce the expected diagnostic in that caller, including a missing release on the error path of `?`.
 
+### Mount tree locking
+
+[`bernel.tree`](io/tree.blood) owns the mutex addresses. A linear `Guard<Names>` protects a path while its text is built. A `Guard<Mounts>` protects iteration over the mount list. Linking, unlinking or moving a mount requires `Locked`, which holds both. `lock()` acquires the rename mutex first. `unlock(move tree)` consumes the pair and releases in reverse order. The lock-free lookup in `mount_on` still uses the existing reader protocol.
+
+The writer and the shutdown path can both release detached mounts. An empty queue alone cannot tell them whether another consumer is still freeing a batch. They hold a separate `Guard<Drain>` until the last release finishes. Producers can still queue more work, including a parent released by a child. The [boot test](io/test.blood) blocks the writer in `fs_end` and starts a second consumer while the queue is empty.
+
 ## Processor bugs
 
 The places are in the entry code and in `switch_to`. As with SMAP, each is written as no-ops that boot replaces on processors that need it, so others pay nothing. Four defenses exist, in `metal/defend.blood` and `metal/isolate.blood`: page tables of their own for programs, a fence after the entry's `swapgs`, clearing the processor's buffers on the way out, and the one switch that newer processors have to keep a program's branch history away from the kernel. The rest of the table is *(planned)*.

@@ -82,3 +82,63 @@ reject forged-borrow unbound_name <<'BLOOD'
 namespace bernel
 priv fn forge() -> bernel.scalar.FileUse { bernel.scalar.FileUse.Borrowed { address: 0 } }
 BLOOD
+
+reject missing-unlock linear_not_consumed <<'BLOOD'
+namespace bernel
+priv fn leak_lock() needs { Hw } {
+    let tree = bernel.tree.lock()
+    let _ = mounts_first(tree.mounts)
+}
+BLOOD
+
+reject double-unlock use_after_move <<'BLOOD'
+namespace bernel
+priv fn unlock_twice() needs { Hw } {
+    let tree = bernel.tree.lock()
+    bernel.tree.unlock(move tree)
+    bernel.tree.unlock(move tree)
+}
+BLOOD
+
+reject mutate-after-unlock use_after_move <<'BLOOD'
+namespace bernel
+priv fn late_link(m: u64) needs { Hw } {
+    let tree = bernel.tree.lock()
+    bernel.tree.unlock(move tree)
+    mount_link(tree, m)
+}
+BLOOD
+
+reject rename-only-update type_mismatch <<'BLOOD'
+namespace bernel
+priv fn partial_lock(m: u64) needs { Hw } {
+    let names = bernel.tree.names()
+    mount_unlink(names, m)
+    bernel.tree.release(move names)
+}
+BLOOD
+
+reject wrong-drain-guard type_mismatch <<'BLOOD'
+namespace bernel
+priv fn wrong_guard() needs { Hw } {
+    let mounts = bernel.tree.mounts()
+    drain_pending(mounts)
+    bernel.tree.release(move mounts)
+}
+BLOOD
+
+reject forged-guard privacy_violation <<'BLOOD'
+namespace bernel
+priv fn forge() -> bernel.tree.Guard<bernel.tree.Mounts> {
+    bernel.tree.Guard<bernel.tree.Mounts> { address: 0 }
+}
+BLOOD
+
+reject reversed-tree-locks privacy_violation <<'BLOOD'
+namespace bernel
+priv fn reversed() -> bernel.tree.Locked needs { Hw } {
+    let mounts = bernel.tree.mounts()
+    let names = bernel.tree.names()
+    bernel.tree.Locked { names: move names, mounts: move mounts }
+}
+BLOOD

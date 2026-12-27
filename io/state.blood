@@ -2,7 +2,7 @@
 namespace bernel
 
 /// Bytes 7168 to 8191 of the kernel's globals belong to `io/`.
-const V_IO: u64 = 7168
+pub const V_IO: u64 = 7168
 /// The next free address for device registers.
 const V_DEVICE_NEXT: u64 = V_IO
 /// What each interrupt vector from [[VECTOR_IO]] on belongs to: a frame of addresses, and how many are given out.

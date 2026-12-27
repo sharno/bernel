@@ -1,0 +1,59 @@
+/// A guard is consumed by release and borrowed by operations that need the lock.
+namespace bernel.tree
+
+/// Three consecutive 48-byte sleeping mutexes. The drain is independent of the tree.
+priv const V_MOUNT_DRAIN: u64 = bernel.V_IO + 224
+priv const V_RENAME_MUTEX: u64 = bernel.V_IO + 272
+priv const V_MOUNT_MUTEX: u64 = bernel.V_IO + 320
+
+// These types distinguish the locks at compile time. Only Guard owns a mutex.
+@derive(Copy)
+pub struct Names {}
+@derive(Copy)
+pub struct Mounts {}
+@derive(Copy)
+pub struct Drain {}
+
+pub linear struct Guard<Key> { priv address: u64 }
+pub linear struct Locked { priv names: Guard<Names>, priv mounts: Guard<Mounts> }
+
+priv fn take<Key>(offset: u64) -> Guard<Key> needs { bernel.Hw } {
+    let address = bernel.Hw.at_k_vars() + offset
+    bernel.mutex_lock(address)
+    Guard { address }
+}
+
+pub fn release<Key>(move guard: Guard<Key>) needs { bernel.Hw } {
+    let Guard { address } = move guard
+    bernel.mutex_unlock(address)
+}
+
+pub fn names() -> Guard<Names> needs { bernel.Hw } { take<Names>(V_RENAME_MUTEX) }
+
+pub fn mounts() -> Guard<Mounts> needs { bernel.Hw } { take<Mounts>(V_MOUNT_MUTEX) }
+
+pub fn drain() -> Guard<Drain> needs { bernel.Hw } { take<Drain>(V_MOUNT_DRAIN) }
+
+/// Only for the boot test that holds the writer at fs_end.
+pub fn drain_waiting() -> bool needs { bernel.Hw } {
+    bernel.mutex_waiting(bernel.Hw.at_k_vars() + V_MOUNT_DRAIN)
+}
+
+/// Take the rename mutex before the mount mutex. Release in reverse order.
+pub fn lock() -> Locked needs { bernel.Hw } {
+    let names_held = names()
+    Locked { names: move names_held, mounts: mounts() }
+}
+
+pub fn unlock(move tree: Locked) needs { bernel.Hw } {
+    let Locked { names, mounts } = move tree
+    release(move mounts)
+    release(move names)
+}
+
+test "the tree mutexes fit between the name hash key and the mount list" {
+    assert bernel.V_SECRET + 8 <= V_MOUNT_DRAIN
+    assert V_MOUNT_DRAIN + bernel.MUTEX_SIZE <= V_RENAME_MUTEX
+    assert V_RENAME_MUTEX + bernel.MUTEX_SIZE <= V_MOUNT_MUTEX
+    assert V_MOUNT_MUTEX + bernel.MUTEX_SIZE <= bernel.V_MOUNTS
+}

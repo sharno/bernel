@@ -20,13 +20,12 @@ pub fn mount_drain_test() needs { Hw } {
         .Err(_) => panic("cannot start the mount drain test")
         .Ok((m, waiter)) => {
             let filesystems = Hw.at_k_vars() + V_FS_MUTEX
-            let drain = Hw.at_k_vars() + V_MOUNT_DRAIN
             mutex_lock(filesystems)
             mount_ended(m)
             // fs_end cannot decrement FS_MOUNTS until we let the writer proceed.
             while !mutex_waiting(filesystems) { thread_yield() }
             thread_start(waiter)
-            while !mutex_waiting(drain) && Hw.load_acq64(done) == 0 { thread_yield() }
+            while !bernel.tree.drain_waiting() && Hw.load_acq64(done) == 0 { thread_yield() }
             let early = Hw.load_acq64(done)
             mutex_unlock(filesystems)
             while Hw.load_acq64(done) == 0 { thread_yield() }

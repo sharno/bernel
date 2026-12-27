@@ -585,7 +585,7 @@ fn rename_spots(a: Spot, b: Spot, flags: u64) needs { Hw } fails { Errno } {
     let da = node_of(a.dir)
     let db = node_of(b.dir)
     // One rename of the others at a time, so directories can't move while their order is looked at.
-    mutex_lock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    let names = bernel.tree.names()
     // A directory is locked before what is in it, also here.
     let first: u64 = if is_under(a.dir.name, b.dir.name) { db } else { if is_under(b.dir.name, a.dir.name) || da < db { da } else { db } }
     mutex_lock(first + N_LOCK)
@@ -600,7 +600,7 @@ fn rename_spots(a: Spot, b: Spot, flags: u64) needs { Hw } fails { Errno } {
     }
     if da != db { mutex_unlock(db + N_LOCK) }
     mutex_unlock(da + N_LOCK)
-    mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    bernel.tree.release(move names)
     rename_end(x, y, r is .Ok(_))
     let _ = unpack(r)?
 }
@@ -731,14 +731,14 @@ fn call_getcwd(to: u64, room: u64) -> u64 needs { Hw } fails { Errno } {
 /// The path of a place, written to the end of the frame at `page`, with a zero after it.
 pub fn place_text(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
     // The rename mutex keeps names and their parents as they are.
-    mutex_lock(Hw.at_k_vars() + V_RENAME_MUTEX)
-    let r = try place_text_held(p, page)
-    mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
+    let names = bernel.tree.names()
+    let r = try place_text_held(names, p, page)
+    bernel.tree.release(move names)
     match r { .Ok(b) => b, .Err(e) => fail e }
 }
 
 /// The same for who has the rename mutex already.
-pub fn place_text_held(p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
+pub fn place_text_held(_names: bernel.tree.Guard<bernel.tree.Names>, p: Place, page: u64) -> Bytes needs { Hw } fails { Errno } {
     let start = page + PAGE - 1
     Hw.w8(start, 0)
     let root = place_root()

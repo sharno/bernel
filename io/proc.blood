@@ -1670,26 +1670,26 @@ fn say_path(x: u64, b: Bytes) needs { Hw } {
 fn mounts_text(x: u64, info: bool) needs { Hw } fails { Errno } {
     let page = frame_try()
     if page == 0 { fail ENOMEM }
-    tree_lock()
+    let tree = bernel.tree.lock()
     // The list has the newest first, and readers want the order they came in.
     let count: u64 = 0
-    let m = mounts_first()
+    let m = mounts_first(tree.mounts)
     while m != 0 {
         count += 1
-        m = mount_next(m)
+        m = mount_next(tree.mounts, m)
     }
     for i in 0..count {
-        m = mounts_first()
-        for _ in 0..count - 1 - i { m = mount_next(m) }
+        m = mounts_first(tree.mounts)
+        for _ in 0..count - 1 - i { m = mount_next(tree.mounts, m) }
         if mount_is_off(m) { continue }
         // Where its own top is seen.
-        let r = try place_text_held(Place { mount: m, name: Hw.r64(m + MT_ROOT) }, DIRECT + page)
+        let r = try place_text_held(tree.names, Place { mount: m, name: Hw.r64(m + MT_ROOT) }, DIRECT + page)
         if r is .Ok(b) {
             if Hw.r8(b.at) != '/' { continue }
             mount_line(x, m, b, info)
         }
     }
-    tree_unlock()
+    bernel.tree.unlock(move tree)
     frame_free(page)
 }
 

@@ -33,9 +33,6 @@ pub const MOUNT_NO_TIMES: u64 = 8
 /// Added to the count of a detached mount until the processors' counts are in it, so it can't seem to end before.
 const NOT_YET: u64 = 1 << 40
 
-/// Serializes consumers of the detached list. Producers can still queue a parent from mount_free.
-const V_MOUNT_DRAIN: u64 = V_IO + 224
-const V_MOUNT_MUTEX: u64 = V_IO + 320
 const V_MOUNTS: u64 = V_IO + 368
 /// Detached mounts whose last user left, for [[mounts_end]].
 const V_MOUNTS_ENDED: u64 = V_IO + 472
@@ -58,18 +55,18 @@ pub fn mount_writer(m: u64, change: u64) needs { Hw } { let _ = Hw.add64(users_a
 /// detached and is still used.
 @overflow(wrap)
 pub fn fs_is_written(fs: u64) -> bool needs { Hw } {
-    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    let held = bernel.tree.mounts()
     let writers: u64 = 0
     let mounts: u64 = 0
-    let m = mounts_first()
+    let m = mounts_first(held)
     while m != 0 {
         if Hw.r64(m + MT_FS) == fs {
             mounts += 1
             for i in 0..global(V_CPUS) { writers += Hw.vr64(users_at(m, i) + 8) }
         }
-        m = mount_next(m)
+        m = mount_next(held, m)
     }
-    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
+    bernel.tree.release(move held)
     writers != 0 || mounts != Hw.vr64(fs + FS_MOUNTS)
 }
 
@@ -88,9 +85,13 @@ fn mount_ended(m: u64) needs { Hw } {
 pub fn mounts_end() needs { Hw } {
     // An empty list can mean the writer already took a batch. Settle and shutdown
     // must wait through the last mount_free, which can sleep and enqueue a parent.
-    let drain = Hw.at_k_vars() + V_MOUNT_DRAIN
+    let drain = bernel.tree.drain()
+    drain_pending(drain)
+    bernel.tree.release(move drain)
+}
+
+priv fn drain_pending(_held: bernel.tree.Guard<bernel.tree.Drain>) needs { Hw } {
     let pending = Hw.at_k_vars() + V_MOUNTS_ENDED
-    mutex_lock(drain)
     while Hw.vr64(pending) != 0 {
         let m = Hw.swap64(pending, 0)
         while m != 0 {
@@ -99,7 +100,6 @@ pub fn mounts_end() needs { Hw } {
             m = next
         }
     }
-    mutex_unlock(drain)
 }
 
 pub fn mount_keep(m: u64) needs { Hw } { mount_count(m, 1) }
@@ -133,20 +133,9 @@ pub fn mount_on(on: u64, name: u64) -> u64 needs { Hw } {
 /// Whether a mount was detached, or is the one below everything.
 pub fn mount_is_off(m: u64) -> bool needs { Hw } { Hw.vr64(m + MT_FLAGS) & MOUNT_DETACHED != 0 || m == global(V_FIRST_MOUNT) }
 
-pub fn mounts_first() -> u64 needs { Hw } { Hw.load_acq64(Hw.at_k_vars() + V_MOUNTS) }
+pub fn mounts_first(_held: bernel.tree.Guard<bernel.tree.Mounts>) -> u64 needs { Hw } { Hw.load_acq64(Hw.at_k_vars() + V_MOUNTS) }
 
-pub fn mount_next(m: u64) -> u64 needs { Hw } { Hw.load_acq64(m + MT_NEXT) }
-
-/// Hold both mutexes that keep the tree as it is.
-fn tree_lock() needs { Hw } {
-    mutex_lock(Hw.at_k_vars() + V_RENAME_MUTEX)
-    mutex_lock(Hw.at_k_vars() + V_MOUNT_MUTEX)
-}
-
-fn tree_unlock() needs { Hw } {
-    mutex_unlock(Hw.at_k_vars() + V_MOUNT_MUTEX)
-    mutex_unlock(Hw.at_k_vars() + V_RENAME_MUTEX)
-}
+pub fn mount_next(_held: bernel.tree.Guard<bernel.tree.Mounts>, m: u64) -> u64 needs { Hw } { Hw.load_acq64(m + MT_NEXT) }
 
 /// Show name `root` of file system `fs` at `at`, which is nothing for the first mount. Takes over the references of
 /// `at`, also when it fails.
@@ -155,11 +144,11 @@ pub fn mount_add(fs: u64, root: u64, at: Place, flags: u64) -> u64 needs { Hw } 
         if at.name != 0 { place_let_go(at) }
         fail e
     } }
-    tree_lock()
+    let tree = bernel.tree.lock()
     Hw.w64(m + MT_PARENT, at.mount)
     Hw.w64(m + MT_POINT, at.name)
-    mount_link(m)
-    tree_unlock()
+    mount_link(tree, m)
+    bernel.tree.unlock(move tree)
     m
 }
 
@@ -187,41 +176,41 @@ fn mount_unmake(m: u64) needs { Hw } {
 }
 
 /// First in the list, so the newest of two on one place is the one to see. The tree is locked.
-fn mount_link(m: u64) needs { Hw } {
+fn mount_link(_tree: bernel.tree.Locked, m: u64) needs { Hw } {
     Hw.w64(m + MT_NEXT, global(V_MOUNTS))
     Hw.store_rel64(Hw.at_k_vars() + V_MOUNTS, m)
     if Hw.r64(m + MT_POINT) != 0 { name_mounted(Hw.r64(m + MT_POINT), true) }
 }
 
-fn mount_unlink(m: u64) needs { Hw } {
+fn mount_unlink(tree: bernel.tree.Locked, m: u64) needs { Hw } {
     let at = Hw.at_k_vars() + V_MOUNTS
     while Hw.r64(at) != m { at = Hw.r64(at) + MT_NEXT }
     Hw.store_rel64(at, Hw.r64(m + MT_NEXT))
-    point_left(Hw.r64(m + MT_POINT))
+    point_left(tree, Hw.r64(m + MT_POINT))
 }
 
 /// Something was taken off `point`: is anything else mounted there?
-fn point_left(point: u64) needs { Hw } {
+fn point_left(tree: bernel.tree.Locked, point: u64) needs { Hw } {
     if point == 0 { return }
-    let m = mounts_first()
+    let m = mounts_first(tree.mounts)
     while m != 0 {
         if Hw.r64(m + MT_POINT) == point { return }
-        m = mount_next(m)
+        m = mount_next(tree.mounts, m)
     }
     name_mounted(point, false)
 }
 
-fn has_mounts(m: u64) -> bool needs { Hw } {
-    let c = mounts_first()
+fn has_mounts(tree: bernel.tree.Locked, m: u64) -> bool needs { Hw } {
+    let c = mounts_first(tree.mounts)
     while c != 0 {
         if Hw.r64(c + MT_PARENT) == m { return true }
-        c = mount_next(c)
+        c = mount_next(tree.mounts, c)
     }
     false
 }
 
 /// Whether mount `m` is `top` or somewhere on it.
-fn mount_under(m: u64, top: u64) -> bool needs { Hw } {
+fn mount_under(_tree: bernel.tree.Locked, m: u64, top: u64) -> bool needs { Hw } {
     let at = m
     while at != 0 {
         if at == top { return true }
@@ -248,15 +237,15 @@ pub fn mount_remove(m: u64, lazy: bool) needs { Hw } fails { Errno } {
         mount_detach_all(m)
         return
     }
-    tree_lock()
+    let tree = bernel.tree.lock()
     let busy = Hw.or64(m + MT_FLAGS, MOUNT_LEAVING) & (MOUNT_LEAVING | MOUNT_DETACHED) != 0
     if !busy {
         // Who took a reference without seeing the flag has counted it by the time every processor gave way.
         everyone_gave_way()
-        busy = mount_users(m) != 0 || has_mounts(m)
-        if busy { let _ = Hw.and64(m + MT_FLAGS, MOUNT_LEAVING ^ NONE) } else { mount_unlink(m) }
+        busy = mount_users(m) != 0 || has_mounts(tree, m)
+        if busy { let _ = Hw.and64(m + MT_FLAGS, MOUNT_LEAVING ^ NONE) } else { mount_unlink(tree, m) }
     }
-    tree_unlock()
+    bernel.tree.unlock(move tree)
     if busy { fail EBUSY }
     everyone_gave_way()
     mount_free(m)
@@ -264,16 +253,16 @@ pub fn mount_remove(m: u64, lazy: bool) needs { Hw } fails { Errno } {
 
 fn mount_detach_all(top: u64) needs { Hw } {
     while true {
-        tree_lock()
+        let tree = bernel.tree.lock()
         // One with nothing on it, until it is the top itself.
-        let m = mounts_first()
-        while m != 0 && !(mount_under(m, top) && !has_mounts(m)) { m = mount_next(m) }
+        let m = mounts_first(tree.mounts)
+        while m != 0 && !(mount_under(tree, m, top) && !has_mounts(tree, m)) { m = mount_next(tree.mounts, m) }
         if m != 0 {
-            mount_unlink(m)
+            mount_unlink(tree, m)
             Hw.w64(m + MT_LEFT, NOT_YET)
             let _ = Hw.or64(m + MT_FLAGS, MOUNT_DETACHED)
         }
-        tree_unlock()
+        bernel.tree.unlock(move tree)
         if m == 0 { return }
         // Now nobody counts on a processor of its own any more, and that sum is final.
         everyone_gave_way()
@@ -290,17 +279,17 @@ fn mount_settle(m: u64) needs { Hw } {
 
 /// Show mount `m` at `to` and no longer where it was. Takes over the references of `to`, also when it fails.
 pub fn mount_move(m: u64, to: Place) needs { Hw } fails { Errno } {
-    tree_lock()
+    let tree = bernel.tree.lock()
     let on = Hw.r64(m + MT_PARENT)
     let fine = on != 0 && Hw.vr64(m + MT_FLAGS) & MOUNT_DETACHED == 0
-    let circle = mount_under(to.mount, m)
+    let circle = mount_under(tree, to.mount, m)
     let was = Place { mount: on, name: Hw.r64(m + MT_POINT) }
     if fine && !circle {
-        mount_unlink(m)
-        mount_put(m, to)
-        mount_link(m)
+        mount_unlink(tree, m)
+        mount_put(tree, m, to)
+        mount_link(tree, m)
     }
-    tree_unlock()
+    bernel.tree.unlock(move tree)
     if !fine || circle {
         place_let_go(to)
         if circle { fail ELOOP }
@@ -310,7 +299,7 @@ pub fn mount_move(m: u64, to: Place) needs { Hw } fails { Errno } {
 }
 
 /// Write down where a mount sits, so that walks notice.
-fn mount_put(m: u64, at: Place) needs { Hw } {
+fn mount_put(_tree: bernel.tree.Locked, m: u64, at: Place) needs { Hw } {
     let flags = Hw.irq_save()
     tree_changes()
     Hw.vw64(m + MT_PARENT, at.mount)
@@ -325,13 +314,13 @@ pub fn mounts_pivot(new: Place, old: Place) needs { Hw } fails { Errno } {
     let root = place_root()
     let m = new.mount
     let was = root.mount
-    tree_lock()
+    let tree = bernel.tree.lock()
     let on = Hw.r64(m + MT_PARENT)
     let r: Result<u64, Errno> = try {
         // Neither may be on the root's own mount, both must be mounts, and the old one must be found from the new.
         if m == was || old.mount == was { fail EBUSY }
         if new.name != Hw.r64(m + MT_ROOT) || root.name != Hw.r64(was + MT_ROOT) || on == 0 { fail EINVAL }
-        if !place_under(old, new) { fail EINVAL }
+        if !place_under(tree, old, new) { fail EINVAL }
         if (Hw.vr64(m + MT_FLAGS) | Hw.vr64(was + MT_FLAGS)) & MOUNT_DETACHED != 0 { fail EINVAL }
         // The first mount of all has no place that the new one could take.
         if Hw.r64(was + MT_PARENT) == 0 && was == global(V_FIRST_MOUNT) { fail EINVAL }
@@ -340,15 +329,15 @@ pub fn mounts_pivot(new: Place, old: Place) needs { Hw } fails { Errno } {
     let point = Place { mount: on, name: Hw.r64(m + MT_POINT) }
     if r is .Ok(_) {
         place_hold(old)
-        mount_unlink(m)
-        mount_unlink(was)
-        mount_put(m, Place { mount: Hw.r64(was + MT_PARENT), name: Hw.r64(was + MT_POINT) })
-        mount_put(was, old)
-        mount_link(m)
-        mount_link(was)
+        mount_unlink(tree, m)
+        mount_unlink(tree, was)
+        mount_put(tree, m, Place { mount: Hw.r64(was + MT_PARENT), name: Hw.r64(was + MT_POINT) })
+        mount_put(tree, was, old)
+        mount_link(tree, m)
+        mount_link(tree, was)
         place_hold(new)
     }
-    tree_unlock()
+    bernel.tree.unlock(move tree)
     let _ = unpack(r)?
     place_let_go(point)
     places_swap(root, new)
@@ -359,7 +348,7 @@ pub fn mounts_pivot(new: Place, old: Place) needs { Hw } fails { Errno } {
 pub const V_FIRST_MOUNT: u64 = V_IO + 520
 
 /// Whether `p` is `top` or below it, also through mounts. The tree is locked.
-fn place_under(p: Place, top: Place) -> bool needs { Hw } {
+fn place_under(_tree: bernel.tree.Locked, p: Place, top: Place) -> bool needs { Hw } {
     let at = p
     while at.mount != top.mount {
         if Hw.r64(at.mount + MT_PARENT) == 0 { return false }
@@ -560,12 +549,14 @@ fn mount_copies(within: Place, to: u64, on: u64, deep: u64) needs { Hw } fails {
     if deep > BINDS_DEEP { fail ELOOP }
     let last: u64 = 0
     while true {
-        tree_lock()
+        let tree = bernel.tree.lock()
         // The list grows at its front while this goes on, so what comes after the last one is still right.
-        let c = if last == 0 { mounts_first() } else { mount_next(last) }
-        while c != 0 && !(Hw.r64(c + MT_PARENT) == on && !mount_under(c, to) && (on != within.mount || is_under(Hw.r64(c + MT_POINT), within.name))) { c = mount_next(c) }
+        let c = if last == 0 { mounts_first(tree.mounts) } else { mount_next(tree.mounts, last) }
+        while c != 0 && !(Hw.r64(c + MT_PARENT) == on && !mount_under(tree, c, to) && (on != within.mount || is_under(Hw.r64(c + MT_POINT), within.name))) {
+            c = mount_next(tree.mounts, c)
+        }
         if c != 0 { mount_keep(c) }
-        tree_unlock()
+        bernel.tree.unlock(move tree)
         if last != 0 { mount_drop(last) }
         if c == 0 { return }
         last = c
