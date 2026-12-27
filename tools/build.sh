@@ -25,7 +25,8 @@ for a; do case \$a in @*) grep '\.o"*\$' "\${a#@}" | tr -d '"' | xargs -I{} cp {
 exec "$llvm/ld.lld" "\$@"
 END
 chmod +x "$w/ld.lld"
-BLOOD_LLVM_BIN=$w BLOOD_CPU=generic blood build bernel --emit staticlib --lto full -o out/blood.a
+# A host build on Arm would give the linker Arm bitcode before the kernel rules are applied.
+BLOOD_LLVM_BIN=$w BLOOD_CPU=generic blood build bernel --target linux-x64 --emit staticlib --lto full -o out/blood.a
 [ -n "$(ls out/bc)" ] || { echo 'error: Blood gave lld no bitcode'; exit 1; }
 units=
 for f in out/bc/*; do
@@ -33,9 +34,9 @@ for f in out/bc/*; do
   units="$units $f"
 done
 tools/gen-hw.sh ir > out/hw.ll
-llvm-link $units out/hw.ll -S -o out/linked.ll 2> out/link.log || { cat out/link.log; exit 1; }
-sed -i -e '/^attributes #/{s/ "frame-pointer"="[a-z-]*"//;s/ { / { noredzone "frame-pointer"="all" /}' \
-  -e 's/^target triple = .*/target triple = "x86_64-unknown-none-elf"/' out/linked.ll
+llvm-link $units out/hw.ll -S -o "$w/linked.ll" 2> out/link.log || { cat out/link.log; exit 1; }
+sed -e '/^attributes #/{s/ "frame-pointer"="[a-z-]*"//;s/ { / { noredzone "frame-pointer"="all" /;}' \
+  -e 's/^target triple = .*/target triple = "x86_64-unknown-none-elf"/' "$w/linked.ll" > out/linked.ll
 opt -passes='internalize,default<O2>' -mcpu="$CPU" \
   -internalize-public-api-list=bn_main,bn_run,bn_ap_main,bn_ap_run,bn_trap,bn_syscall,bn_thread,bn_blood_trap out/linked.ll -S -o out/kernel.ll
 llc -O2 -mcpu="$CPU" -mattr=-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-x87,+soft-float \
@@ -46,7 +47,7 @@ clang -target x86_64-unknown-none-elf -c out/kernel.s -o out/kernel.o
 clang -target x86_64-unknown-linux-gnu -c arch/vdso.S -o out/vdso.o
 ld.lld -s -shared -soname linux-vdso.so.1 --hash-style=both --eh-frame-hdr -z rodynamic -T arch/vdso.ld -o out/vdso.so out/vdso.o
 llvm-objcopy --strip-sections out/vdso.so out/vdso.bin
-[ "$(wc -c < out/vdso.bin)" = 4096 ] || { echo "error: the page for programs has $(wc -c < out/vdso.bin) bytes"; exit 1; }
+[ "$(wc -c < out/vdso.bin)" -eq 4096 ] || { echo "error: the page for programs has $(wc -c < out/vdso.bin) bytes"; exit 1; }
 clang -target x86_64-unknown-none-elf -c arch/boot.S -o out/boot.o
 
 link() { ld.lld -T arch/kernel.ld -z max-page-size=4096 --gc-sections -o "$1" out/boot.o out/kernel.o $2; }

@@ -183,10 +183,17 @@ bernel does less per call than Linux: no security modules, no tracing, and few d
 
 Needs Blood 0.0.22, clang, LLVM and lld 18, QEMU, and for the test programs `musl-gcc` and `cpio`.
 
+To check the scalar file protocol on the host, run `blood test kernel/scalar_tests.blood`. The kernel build targets x86-64 even on an Arm host. Building the full test archive still needs a Linux userland.
+
     tools/build.sh && tools/archive.sh
     ARCHIVE=out/programs.cpio CPUS=4 tools/run.sh init=/hello
     test/boot.sh && test/programs.sh
 
 To compare with Linux, put a kernel image at `out/vmlinuz`. To test blibc too, copy its `out/lib` to `out/blibc/lib` before `tools/archive.sh`.
+
+Without KVM, run `test/boot.sh tcg`. With the archive and Linux image in place, these commands run the same file tests under software emulation. A successful bernel run exits with status 33.
+
+    ACCEL=tcg ARCHIVE=out/programs.cpio CPUS=2 tools/run.sh settle init=/files
+    ACCEL=tcg ARCHIVE=out/programs.cpio CPUS=2 tools/linux.sh files
 
 On the command line: `quiet` prints less, `marks` shows where the boot's time went, `selftest` tests all processors first, `init=NAME` picks the program, ` -- ` at the end starts its arguments, `root=/dev/vda`, `root=/dev/vda1` or `root=PARTUUID=...` takes the root from a disk or a partition, read-only unless there is also `rw`, `runs=N` repeats it, `trace` logs every system call, `everywhere` runs it on every processor, `stay` keeps the machine up, and `die=` with `panic`, `overflow`, `bounds`, `null`, `text`, `data`, `direct`, `stack`, `early`, `twice`, `stuck` or `deaf` ends it that way. `settle` waits at the end until nothing is left and counts what was not given back. `write=` names the disks of a PC that may be written, and `defend=` and `meltdown=` choose the defenses, see [docs/metal.md](docs/metal.md).
